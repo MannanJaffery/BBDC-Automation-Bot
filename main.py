@@ -2,7 +2,12 @@ import asyncio
 from playwright.async_api import async_playwright
 from dotenv import load_dotenv
 from modules.bypassImageCaptcha import wait_for_captcha
-from modules.dateSelection import get_date_selection
+from modules.dateSelection import (
+    get_date_selection,
+    select_specific_date,
+    select_date_range,
+    select_whole_month,
+)
 
 import os
 
@@ -52,8 +57,18 @@ async def main():
         date_config = get_date_selection()
         print(f"\n[*] Date config: {date_config}")
 
-        await page.wait_for_timeout(5000)
-        await browser.close()
+        # Select the date(s) on the calendar
+        if date_config["type"] == "specific":
+            await select_specific_date(page, date_config["dates"][0])
+
+        elif date_config["type"] == "range":
+            start, end = date_config["dates"]
+            await select_date_range(page, start, end)
+
+        elif date_config["type"] == "month":
+            await select_whole_month(
+                page, date_config["month"], date_config["year"]
+            )
 
 
 if __name__ == "__main__":

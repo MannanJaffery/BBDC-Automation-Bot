@@ -1,6 +1,294 @@
 import re
-from datetime import datetime, date
+import time
+import random
+import calendar as _cal
+from datetime import datetime, date, timedelta
 
+
+# ─── Calendar selectors ────────────────────────────────────────────────────────
+_MONTH_LIST_SELECTOR = (
+    "#app > div > div > main > div > div > "
+    "div.flex.nav-web-view.d-none.d-md-flex > div > "
+    "div.web-view.d-none.d-md-block > div.row > "
+    "div.col-left.col.col-4 > div.calendar > "
+    "div.dateList.dateList-web.d-none.d-md-flex"
+)
+
+_GRID_SELECTOR = (
+    "#app > div > div > main > div > div > "
+    "div.flex.nav-web-view.d-none.d-md-flex > div > "
+    "div.web-view.d-none.d-md-block > div.row > "
+    "div.col-left.col.col-4 > div.calendar > "
+    "div.row.calendar-row > div > div"
+)
+
+_MONTH_MAP = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4,
+    "MAY": 5, "JUN": 6, "JUL": 7, "AUG": 8,
+    "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+
+_REVERSE_MONTH_MAP = {v: k for k, v in _MONTH_MAP.items()}
+
+
+# ─── Calendar interaction ──────────────────────────────────────────────────────
+
+# ── High-level dispatch functions (called from main.py) ────────────────────────
+
+async def select_specific_date(page, target_date: date):
+    """
+    Mode 1 – Fixed / Specific Date.
+    Validates the date, navigates to the month, and clicks the day.
+    Retries infinitely with random refresh if the day is not available.
+    """
+    _validate_not_past(target_date)
+    iso = target_date.isoformat()
+
+    print(f"\n{'=' * 55}")
+    print(f"  MODE: Specific Date  |  Target: {iso}")
+    print(f"{'=' * 55}")
+
+    while True:
+        # One initial refresh / month navigation per attempt
+        print("[Action]: Initial Refresh performed.")
+        await _navigate_to_month(page, target_date)
+
+        grid = page.locator(_GRID_SELECTOR)
+        await grid.wait_for(state="visible")
+        await page.wait_for_timeout(500)
+
+        result = await _check_day_in_grid(grid, target_date)
+
+        if result == "clicked":
+            print("[Final]: Logic complete.")
+            return
+
+        # Not available → refresh and retry
+        delay = random.randint(10, 30)
+        print(
+            f"[Checking]: {iso} - Status: Not Available. "
+            f"Retrying in {delay}s..."
+        )
+        time.sleep(delay)
+        await page.reload(wait_until="domcontentloaded")
+
+
+async def select_date_range(page, start_date: date, end_date: date):
+    """
+    Mode 2 – Date Range (must be within a single month).
+    Navigates to the month once, scans all dates in the range on the
+    current DOM, clicks only the FIRST available date, then exits.
+    Refreshes only after the entire range has been checked with no match.
+    """
+    # ── Validation ──────────────────────────────────────────────────────────
+    if start_date.month != end_date.month or start_date.year != end_date.year:
+        print("[Error]: Range must be within a single month.")
+        raise ValueError("Range must be within a single month.")
+
+    if start_date > end_date:
+        print("[Error]: Start date must be before or equal to end date.")
+        raise ValueError("Start date must be <= end date.")
+
+    print(f"\n{'=' * 55}")
+    print(
+        f"  MODE: Date Range  |  "
+        f"{start_date.isoformat()} → {end_date.isoformat()}"
+    )
+    print(f"{'=' * 55}")
+
+    today = date.today()
+    # Build the ordered list of candidate dates (skip past dates up-front)
+    candidates = []
+    current = start_date
+    while current <= end_date:
+        candidates.append(current)
+        current += timedelta(days=1)
+
+    await _batch_first_available(page, candidates, today, start_date)
+
+
+async def select_whole_month(page, month: int, year: int):
+    """
+    Mode 3 – Whole Month.
+    Navigates to the month once, scans all days on the current DOM,
+    clicks only the FIRST available day, then exits.
+    Refreshes only after the entire month has been checked with no match.
+    """
+    last_day = _cal.monthrange(year, month)[1]
+    today = date.today()
+    month_label = _format_month_button_label(date(year, month, 1))
+
+    print(f"\n{'=' * 55}")
+    print(f"  MODE: Whole Month  |  {month_label}  ({last_day} days)")
+    print(f"{'=' * 55}")
+
+    candidates = [date(year, month, d) for d in range(1, last_day + 1)]
+    ref_date = date(year, month, 1)
+
+    await _batch_first_available(page, candidates, today, ref_date)
+
+
+# ── Batch scanner: single-click, first-match logic ────────────────────────────
+
+async def _batch_first_available(
+    page, candidates: list[date], today: date, ref_date: date
+):
+    """
+    Shared engine for Date Range and Whole Month modes.
+
+    1. Navigate to the month ONCE.
+    2. Iterate *candidates* against the current DOM (no per-date refresh).
+    3. Click the FIRST available date and return immediately.
+    4. If no date was available after a full pass, refresh and repeat.
+    """
+    while True:
+        print("[Action]: Initial Refresh performed.")
+        await _navigate_to_month(page, ref_date)
+
+        grid = page.locator(_GRID_SELECTOR)
+        await grid.wait_for(state="visible")
+        await page.wait_for_timeout(500)
+
+        found_any = False
+        for d in candidates:
+            iso = d.isoformat()
+
+            if d < today:
+                print(
+                    f"[Checking]: {iso} - "
+                    f"Status: Invalid (Past Date). Skipping."
+                )
+                continue
+
+            result = await _check_day_in_grid(grid, d)
+
+            if result == "clicked":
+                print("[Final]: Logic complete.")
+                return
+
+            # "not_available" → log and continue to next candidate
+            # (already logged inside _check_day_in_grid)
+            found_any = True  # at least one valid candidate was checked
+
+        # Full pass with no click → refresh and retry
+        delay = random.randint(10, 30)
+        print(
+            f"[Action]: No available date found in this pass. "
+            f"Refreshing in {delay}s..."
+        )
+        time.sleep(delay)
+        await page.reload(wait_until="domcontentloaded")
+
+
+# ── Grid scanner for a single day ─────────────────────────────────────────────
+
+async def _check_day_in_grid(grid, target_date: date) -> str:
+    """
+    Scan <span> elements in *grid* for *target_date.day*.
+
+    Returns:
+        "clicked"        – the date was available and has been clicked.
+        "not_available"  – the date is disabled or missing in the grid.
+    """
+    target_day = str(target_date.day)
+    iso = target_date.isoformat()
+
+    spans = grid.locator("span")
+    count = await spans.count()
+
+    for i in range(count):
+        span = spans.nth(i)
+        text = (await span.text_content() or "").strip()
+
+        if not text or not text.isdigit() or text != target_day:
+            continue
+
+        classes = (await span.get_attribute("class")) or ""
+
+        if "disabled-text" in classes:
+            print(f"[Checking]: {iso} - Status: Not Available.")
+            return "not_available"
+
+        # Available!
+        print(f"[Checking]: {iso} - Status: Match Found! Clicking and exiting loop.")
+        await span.click()
+        print(f"[Action]: Clicked date {iso}")
+        time.sleep(10)
+        return "clicked"
+
+    # Day number not present in the grid at all
+    print(f"[Checking]: {iso} - Status: Not Available.")
+    return "not_available"
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _validate_not_past(d: date):
+    """Raise if the date is in the past."""
+    if d < date.today():
+        raise ValueError(
+            f"[Error]: {d.isoformat()} is in the past. "
+            f"All dates must satisfy Date >= Today."
+        )
+
+
+def _format_month_button_label(target_date: date) -> str:
+    """
+    Convert a date to the button-label format used by the calendar UI.
+    e.g.  date(2026, 9, 15)  →  "SEP'26"
+    """
+    abbr = _REVERSE_MONTH_MAP[target_date.month]
+    short_year = str(target_date.year)[-2:]
+    return f"{abbr}'{short_year}"
+
+
+async def _navigate_to_month(page, target_date: date):
+    """
+    Wait for the month-list bar to render, then click the button whose
+    label matches the target month/year (e.g. "SEP'26").
+
+    If the month button is not present, refresh the page with a random
+    10-30 s delay and keep retrying indefinitely until it appears.
+    """
+    target_label = _format_month_button_label(target_date)
+
+    while True:
+        print(f"[Action]: Navigating to Month: {target_label}")
+
+        month_list = page.locator(_MONTH_LIST_SELECTOR)
+        await month_list.wait_for(state="visible")
+
+        buttons = month_list.locator("button")
+        count = await buttons.count()
+
+        for i in range(count):
+            btn = buttons.nth(i)
+            btn_text = (await btn.text_content() or "").strip().upper()
+
+            if btn_text == target_label:
+                await btn.click()
+                print(f"[Action]: Month button clicked: {target_label}")
+                await page.wait_for_timeout(800)
+                return
+
+        # Month not listed yet → refresh and retry
+        delay = random.randint(10, 30)
+        print(
+            f"[Checking]: Month '{target_label}' not available yet. "
+            f"Refreshing in {delay}s..."
+        )
+        time.sleep(delay)
+        await page.reload(wait_until="domcontentloaded")
+
+
+# ── Legacy wrapper (kept for backward compatibility) ───────────────────────────
+
+async def select_calendar_date(page, target_date: date):
+    """Thin wrapper – delegates to select_specific_date."""
+    await select_specific_date(page, target_date)
+
+
+# ─── Console-based date input ─────────────────────────────────────────────────
 
 def get_date_selection():
     """

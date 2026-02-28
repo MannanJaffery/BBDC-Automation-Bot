@@ -8,7 +8,6 @@ from modules.dateSelection import (
     select_date_range,
     select_whole_month,
 )
-
 import os
 
 
@@ -49,7 +48,6 @@ async def main():
         await page.locator("#app > div > div > main > div > div > div.flex.nav-web-view.d-none.d-md-flex > div > div.web-view.d-none.d-md-block > div > div > div > div > div > div:nth-child(1) > div > div:nth-child(1) > div:nth-child(1) > div:nth-child(1) > div > button").click() #book slot button (first one)
         await page.locator("#app > div.v-dialog__content.v-dialog__content--active > div > div > div.InstrutorTypeList > div > div > div.v-input__slot > div > div:nth-child(1) > div > div").click() #radio button without fixed instructor
         await page.get_by_role(
-            "button",
             name="NEXT"
         ).click()
 

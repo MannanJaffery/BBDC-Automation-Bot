@@ -1,6 +1,7 @@
 import re
 import time
 import random
+import asyncio as _asyncio
 import calendar as _cal
 from datetime import datetime, date, timedelta
 
@@ -20,6 +21,22 @@ _GRID_SELECTOR = (
     "div.web-view.d-none.d-md-block > div.row > "
     "div.col-left.col.col-4 > div.calendar > "
     "div.row.calendar-row > div > div"
+)
+
+# ─── Slot / Confirmation selectors ─────────────────────────────────────────────
+_SLOT_CONTAINER_SELECTOR = (
+    "#app > div > div > main > div > div > "
+    "div.flex.nav-web-view.d-none.d-md-flex > div > "
+    "div.web-view.d-none.d-md-block > div.row > "
+    "div.col-mid.col.col-4 > div > "
+    "div.sessionContent.sessionContent-web.d-none.d-md-flex"
+)
+
+_NEXT_BUTTON_SELECTOR = (
+    "#app > div > div > main > div > div > "
+    "div.flex.nav-web-view.d-none.d-md-flex > div > "
+    "div.web-view.d-none.d-md-block > div.row > "
+    "div.col-right.col.col-4 > button"
 )
 
 _MONTH_MAP = {
@@ -57,19 +74,19 @@ async def select_specific_date(page, target_date: date):
         await grid.wait_for(state="visible")
         await page.wait_for_timeout(500)
 
-        result = await _check_day_in_grid(grid, target_date)
+        result = await _check_day_in_grid(page, grid, target_date)
 
-        if result == "clicked":
+        if result == "booked":
             print("[Final]: Logic complete.")
             return
 
-        # Not available → refresh and retry
-        delay = random.randint(10, 30)
+        # Not available or no slots → refresh and retry
+        delay = random.randint(40, 60)
         print(
             f"[Checking]: {iso} - Status: Not Available. "
             f"Retrying in {delay}s..."
         )
-        time.sleep(delay)
+        await _human_like_idle(page, delay)
         await page.reload(wait_until="domcontentloaded")
 
 
@@ -160,34 +177,42 @@ async def _batch_first_available(
                 )
                 continue
 
-            result = await _check_day_in_grid(grid, d)
+            result = await _check_day_in_grid(page, grid, d)
 
-            if result == "clicked":
+            if result == "booked":
                 print("[Final]: Logic complete.")
                 return
 
-            # "not_available" → log and continue to next candidate
-            # (already logged inside _check_day_in_grid)
-            found_any = True  # at least one valid candidate was checked
+            if result == "no_slots":
+                # Date was clicked but had no slots – continue to next
+                print(f"[Checking]: {iso} - No slots. Trying next date...")
+                found_any = True
+                continue
+
+            # "not_available" → continue to next candidate
+            found_any = True
 
         # Full pass with no click → refresh and retry
-        delay = random.randint(10, 30)
+        delay = random.randint(40, 60)
         print(
             f"[Action]: No available date found in this pass. "
             f"Refreshing in {delay}s..."
         )
-        time.sleep(delay)
+        await _human_like_idle(page, delay)
         await page.reload(wait_until="domcontentloaded")
 
 
 # ── Grid scanner for a single day ─────────────────────────────────────────────
 
-async def _check_day_in_grid(grid, target_date: date) -> str:
+async def _check_day_in_grid(page, grid, target_date: date) -> str:
     """
     Scan <span> elements in *grid* for *target_date.day*.
+    If found and available, click it, then run the slot → confirm → captcha
+    booking flow.
 
     Returns:
-        "clicked"        – the date was available and has been clicked.
+        "booked"         – full booking flow completed (captcha reached).
+        "no_slots"       – date was clicked but no session slots appeared.
         "not_available"  – the date is disabled or missing in the grid.
     """
     target_day = str(target_date.day)
@@ -213,12 +238,163 @@ async def _check_day_in_grid(grid, target_date: date) -> str:
         print(f"[Checking]: {iso} - Status: Match Found! Clicking and exiting loop.")
         await span.click()
         print(f"[Action]: Clicked date {iso}")
-        time.sleep(10)
-        return "clicked"
+
+        # Attempt to book a slot on this date
+        slot_result = await _book_slot_and_confirm(page)
+        return slot_result  # "booked" or "no_slots"
 
     # Day number not present in the grid at all
     print(f"[Checking]: {iso} - Status: Not Available.")
     return "not_available"
+
+
+# ── Slot selection → Confirmation → Captcha ───────────────────────────────────
+
+async def _book_slot_and_confirm(page) -> str:
+    """
+    After a date has been clicked:
+      1. Look for .sessionCard inside the slot container.
+      2. Click the first available slot.
+      3. Click the NEXT button.
+      4. Click CONFIRM in the pop-up.
+      5. Pause for manual captcha resolution.
+
+    Returns:
+        "booked"    – the full flow completed (captcha screen reached).
+        "no_slots"  – no .sessionCard was found for this date.
+    """
+    # 1. Wait briefly for the slot container to render
+    await page.wait_for_timeout(1500)
+
+    slot_container = page.locator(_SLOT_CONTAINER_SELECTOR)
+    try:
+        await slot_container.wait_for(state="visible", timeout=5000)
+    except Exception:
+        print("[Error]: No slots available for this date.")
+        return "no_slots"
+
+    # 2. Find .sessionCard elements
+    cards = slot_container.locator(".sessionCard")
+    card_count = await cards.count()
+
+    if card_count == 0:
+        print("[Error]: No slots available for this date.")
+        return "no_slots"
+
+    # Click the first available session card
+    first_card = cards.first
+    await first_card.click()
+    print("[Action]: Slot found. Clicking first available sessionCard.")
+
+    # 3. Wait for UI to update, then click the NEXT button
+    await page.wait_for_timeout(1000)
+
+    next_btn = page.locator(_NEXT_BUTTON_SELECTOR)
+    await next_btn.wait_for(state="visible", timeout=5000)
+    await next_btn.click()
+    print("[Action]: NEXT button clicked. Proceeding to confirmation.")
+
+    # 4. Click CONFIRM in the confirmation pop-up
+    await page.wait_for_timeout(1000)
+    confirm_btn = page.get_by_role("button", name="CONFIRM")
+    await confirm_btn.wait_for(state="visible", timeout=5000)
+    await confirm_btn.click()
+    print("[Action]: CONFIRM button clicked.")
+
+    # 5. Pause for captcha – wait for manual resolution
+    print("[Status]: Captcha detected. Waiting for manual resolution...")
+    await _wait_for_booking_captcha(page)
+
+    print("[Status]: Captcha resolved. Booking flow complete.")
+    return "booked"
+
+
+async def _wait_for_booking_captcha(page):
+    """
+    Block until the user solves the captcha modal that appears after
+    clicking CONFIRM. Polls every second for the modal to disappear.
+    """
+    # Wait for the captcha container to appear
+    try:
+        await page.locator(".v-dialog__content--active").wait_for(
+            state="visible", timeout=10000
+        )
+    except Exception:
+        # If no modal appeared at all, assume booking went through
+        return
+
+    # Poll until the active dialog is gone (user solved the captcha)
+    while True:
+        visible = await page.locator(".v-dialog__content--active").is_visible()
+        if not visible:
+            break
+        await _asyncio.sleep(1)
+
+
+# ── Human-like idle behaviour (booking page only) ─────────────────────────────
+
+async def _human_like_idle(page, total_seconds: int):
+    """
+    Fill *total_seconds* of idle time with gentle, randomised scrolls
+    and tiny mouse drifts so the wait period looks like a human casually
+    watching the page.  No elements are clicked or interacted with.
+    """
+    viewport = page.viewport_size or {"width": 1280, "height": 720}
+    vw, vh = viewport["width"], viewport["height"]
+    margin = 80
+    # Start the cursor somewhere near the centre
+    cx = vw // 2 + random.randint(-60, 60)
+    cy = vh // 2 + random.randint(-40, 40)
+
+    # 1-2 gentle scroll actions + 2-4 small mouse drifts
+    actions: list[str] = (
+        ["scroll"] * random.randint(1, 2)
+        + ["mouse"] * random.randint(2, 4)
+    )
+    random.shuffle(actions)
+
+    # Distribute total wait time into random gaps around the actions
+    num_gaps = len(actions) + 1
+    weights = [random.uniform(0.5, 1.5) for _ in range(num_gaps)]
+    total_w = sum(weights)
+    gaps = [w / total_w * total_seconds for w in weights]
+
+    for idx, action in enumerate(actions):
+        # --- idle gap before this action ---
+        await _asyncio.sleep(gaps[idx])
+
+        if action == "scroll":
+            scroll_px = random.randint(80, 200)
+            steps = random.randint(3, 6)
+            step_size = scroll_px // steps
+
+            # Slowly scroll down
+            for _ in range(steps):
+                await page.mouse.wheel(0, step_size)
+                await _asyncio.sleep(random.uniform(0.08, 0.25))
+
+            # Small pause at the bottom
+            await _asyncio.sleep(random.uniform(0.4, 1.2))
+
+            # Slowly scroll back up
+            for _ in range(steps):
+                await page.mouse.wheel(0, -step_size)
+                await _asyncio.sleep(random.uniform(0.08, 0.25))
+
+        elif action == "mouse":
+            # 2-4 tiny, slow cursor movements
+            for _ in range(random.randint(2, 4)):
+                cx = max(margin, min(vw - margin,
+                                     cx + random.randint(-45, 45)))
+                cy = max(margin, min(vh - margin,
+                                     cy + random.randint(-35, 35)))
+                await page.mouse.move(
+                    cx, cy, steps=random.randint(6, 15)
+                )
+                await _asyncio.sleep(random.uniform(0.25, 0.7))
+
+    # --- remaining gap after the last action ---
+    await _asyncio.sleep(gaps[-1])
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -272,12 +448,12 @@ async def _navigate_to_month(page, target_date: date):
                 return
 
         # Month not listed yet → refresh and retry
-        delay = random.randint(10, 30)
+        delay = random.randint(40, 60)
         print(
             f"[Checking]: Month '{target_label}' not available yet. "
             f"Refreshing in {delay}s..."
         )
-        time.sleep(delay)
+        await _human_like_idle(page, delay)
         await page.reload(wait_until="domcontentloaded")
 
 

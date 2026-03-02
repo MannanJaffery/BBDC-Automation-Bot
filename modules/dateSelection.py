@@ -4,6 +4,7 @@ import random
 import asyncio as _asyncio
 import calendar as _cal
 from datetime import datetime, date, timedelta
+from modules.telegramNotifier import send_captcha_alert
 
 
 # ─── Calendar selectors ────────────────────────────────────────────────────────
@@ -52,42 +53,76 @@ _REVERSE_MONTH_MAP = {v: k for k, v in _MONTH_MAP.items()}
 
 # ── High-level dispatch functions (called from main.py) ────────────────────────
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 async def select_specific_date(page, target_date: date):
     """
     Mode 1 – Fixed / Specific Date.
-    Validates the date, navigates to the month, and clicks the day.
-    Retries infinitely with random refresh if the day is not available.
+    Uses API response interception to ensure BBDC data is loaded before checking the grid.
     """
     _validate_not_past(target_date)
     iso = target_date.isoformat()
+    
+    # The specific BBDC API URL you found
+    TARGET_API = "**/api/booking/c3practical/listC3PracticalSlotReleased"
 
     print(f"\n{'=' * 55}")
     print(f"  MODE: Specific Date  |  Target: {iso}")
     print(f"{'=' * 55}")
 
     while True:
-        # One initial refresh / month navigation per attempt
-        print("[Action]: Initial Refresh performed.")
-        await _navigate_to_month(page, target_date)
+        try:
+            print("[Action]: Reloading page and waiting for API...")
+            
+            # Use expect_response to wait for the actual data from the BBDC server
+            async with page.expect_response(TARGET_API, timeout=30000) as response_info:
+                # We use default wait (load) instead of domcontentloaded for safety
+                await page.reload()
+            
+            # Ensure the API returned a success (200 OK)
+            response = await response_info.value
+            if response.status != 200:
+                print(f"[Warning]: API returned status {response.status}. Retrying...")
+                continue
 
-        grid = page.locator(_GRID_SELECTOR)
-        await grid.wait_for(state="visible")
-        await page.wait_for_timeout(500)
+            # Now navigate to the month if needed
+            await _navigate_to_month(page, target_date)
 
-        result = await _check_day_in_grid(page, grid, target_date)
+            # Wait for the visual grid to actually appear
+            grid = page.locator(_GRID_SELECTOR)
+            await grid.wait_for(state="visible", timeout=10000)
+            
+            # Small "human" pause to let the UI finish rendering the slots
+            await asyncio.sleep(0.5) 
 
-        if result == "booked":
-            print("[Final]: Logic complete.")
-            return
+            status, details = await _check_day_in_grid(page, grid, target_date)
 
-        # Not available or no slots → refresh and retry
+            if status == "booked":
+                print("[Final]: Logic complete.")
+                return details
+
+        except Exception as e:
+            print(f"[Error]: Something went wrong during reload/wait: {e}")
+
+        # If not available, error occurred, or no slots → refresh and retry
         delay = random.randint(40, 60)
-        print(
-            f"[Checking]: {iso} - Status: Not Available. "
-            f"Retrying in {delay}s..."
-        )
+        print(f"[Checking]: {iso} - Status: Not Available. Retrying in {delay}s...")
+        
         await _human_like_idle(page, delay)
-        await page.reload(wait_until="domcontentloaded")
+
 
 
 async def select_date_range(page, start_date: date, end_date: date):
@@ -121,7 +156,7 @@ async def select_date_range(page, start_date: date, end_date: date):
         candidates.append(current)
         current += timedelta(days=1)
 
-    await _batch_first_available(page, candidates, today, start_date)
+    return await _batch_first_available(page, candidates, today, start_date)
 
 
 async def select_whole_month(page, month: int, year: int):
@@ -142,28 +177,98 @@ async def select_whole_month(page, month: int, year: int):
     candidates = [date(year, month, d) for d in range(1, last_day + 1)]
     ref_date = date(year, month, 1)
 
-    await _batch_first_available(page, candidates, today, ref_date)
+    return await _batch_first_available(page, candidates, today, ref_date)
 
 
 # ── Batch scanner: single-click, first-match logic ────────────────────────────
+
+# async def _batch_first_available(
+#     page, candidates: list[date], today: date, ref_date: date
+# ):
+#     """
+#     Shared engine for Date Range and Whole Month modes.
+
+#     1. Navigate to the month ONCE.
+#     2. Iterate *candidates* against the current DOM (no per-date refresh).
+#     3. Click the FIRST available date and return immediately.
+#     4. If no date was available after a full pass, refresh and repeat.
+#     """
+#     while True:
+#         print("[Action]: Initial Refresh performed.")
+#         await _navigate_to_month(page, ref_date)
+
+#         grid = page.locator(_GRID_SELECTOR)
+#         await grid.wait_for(state="visible")
+#         await page.wait_for_timeout(500)
+
+#         found_any = False
+#         for d in candidates:
+#             iso = d.isoformat()
+
+#             if d < today:
+#                 print(
+#                     f"[Checking]: {iso} - "
+#                     f"Status: Invalid (Past Date). Skipping."
+#                 )
+#                 continue
+
+#             result = await _check_day_in_grid(page, grid, d)
+
+#             if result == "booked":
+#                 print("[Final]: Logic complete.")
+#                 return
+
+#             if result == "no_slots":
+#                 # Date was clicked but had no slots – continue to next
+#                 print(f"[Checking]: {iso} - No slots. Trying next date...")
+#                 found_any = True
+#                 continue
+
+#             # "not_available" → continue to next candidate
+#             found_any = True
+
+#         # Full pass with no click → refresh and retry
+#         delay = random.randint(40, 60)
+#         print(
+#             f"[Action]: No available date found in this pass. "
+#             f"Refreshing in {delay}s..."
+#         )
+#         await _human_like_idle(page, delay)
+#         await page.reload(wait_until="domcontentloaded")
+
+
 
 async def _batch_first_available(
     page, candidates: list[date], today: date, ref_date: date
 ):
     """
     Shared engine for Date Range and Whole Month modes.
-
-    1. Navigate to the month ONCE.
-    2. Iterate *candidates* against the current DOM (no per-date refresh).
-    3. Click the FIRST available date and return immediately.
-    4. If no date was available after a full pass, refresh and repeat.
+    Updated with API-aware reloading to prevent exceptions.
     """
+    TARGET_API = "**/api/booking/c3practical/listC3PracticalSlotReleased"
+
     while True:
-        print("[Action]: Initial Refresh performed.")
+
+        print("[Action]: Reloading and waiting for BBDC slot data...")
+        try:
+            # We wait for the specific API response that contains the calendar data
+            async with page.expect_response(TARGET_API, timeout=30000) as response_info:
+                await page.reload() 
+            
+            # Verify the response was successful
+            resp = await response_info.value
+            if resp.status != 200:
+                print(f"[Warning]: Server returned {resp.status}. Retrying...")
+                continue
+        except Exception as e:
+            print(f"[Error]: Reload/API Timeout: {e}. Retrying...")
+            continue
+
         await _navigate_to_month(page, ref_date)
 
         grid = page.locator(_GRID_SELECTOR)
         await grid.wait_for(state="visible")
+      
         await page.wait_for_timeout(500)
 
         found_any = False
@@ -171,35 +276,32 @@ async def _batch_first_available(
             iso = d.isoformat()
 
             if d < today:
-                print(
-                    f"[Checking]: {iso} - "
-                    f"Status: Invalid (Past Date). Skipping."
-                )
+                print(f"[Checking]: {iso} - Status: Invalid (Past Date). Skipping.")
                 continue
 
-            result = await _check_day_in_grid(page, grid, d)
+            status, details = await _check_day_in_grid(page, grid, d)
 
-            if result == "booked":
+            if status == "booked":
                 print("[Final]: Logic complete.")
-                return
+                return details
 
-            if result == "no_slots":
-                # Date was clicked but had no slots – continue to next
+            if status == "no_slots":
                 print(f"[Checking]: {iso} - No slots. Trying next date...")
                 found_any = True
                 continue
 
-            # "not_available" → continue to next candidate
             found_any = True
 
-        # Full pass with no click → refresh and retry
         delay = random.randint(40, 60)
         print(
             f"[Action]: No available date found in this pass. "
-            f"Refreshing in {delay}s..."
+            f"Waiting {delay}s before next reload..."
         )
         await _human_like_idle(page, delay)
-        await page.reload(wait_until="domcontentloaded")
+
+
+
+
 
 
 # ── Grid scanner for a single day ─────────────────────────────────────────────
@@ -232,7 +334,7 @@ async def _check_day_in_grid(page, grid, target_date: date) -> str:
 
         if "disabled-text" in classes:
             print(f"[Checking]: {iso} - Status: Not Available.")
-            return "not_available"
+            return "not_available", None
 
         # Available!
         print(f"[Checking]: {iso} - Status: Match Found! Clicking and exiting loop.")
@@ -240,17 +342,17 @@ async def _check_day_in_grid(page, grid, target_date: date) -> str:
         print(f"[Action]: Clicked date {iso}")
 
         # Attempt to book a slot on this date
-        slot_result = await _book_slot_and_confirm(page)
-        return slot_result  # "booked" or "no_slots"
+        status, details = await _book_slot_and_confirm(page, target_date)
+        return status, details  # ("booked", details) or ("no_slots", None)
 
     # Day number not present in the grid at all
     print(f"[Checking]: {iso} - Status: Not Available.")
-    return "not_available"
+    return "not_available", None
 
 
 # ── Slot selection → Confirmation → Captcha ───────────────────────────────────
 
-async def _book_slot_and_confirm(page) -> str:
+async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
     """
     After a date has been clicked:
       1. Look for .sessionCard inside the slot container.
@@ -271,7 +373,7 @@ async def _book_slot_and_confirm(page) -> str:
         await slot_container.wait_for(state="visible", timeout=5000)
     except Exception:
         print("[Error]: No slots available for this date.")
-        return "no_slots"
+        return "no_slots", None
 
     # 2. Find .sessionCard elements
     cards = slot_container.locator(".sessionCard")
@@ -279,12 +381,13 @@ async def _book_slot_and_confirm(page) -> str:
 
     if card_count == 0:
         print("[Error]: No slots available for this date.")
-        return "no_slots"
+        return "no_slots", None
 
-    # Click the first available session card
+    # Click the first available session card & capture its text
     first_card = cards.first
+    session_text = (await first_card.text_content() or "").strip()
     await first_card.click()
-    print("[Action]: Slot found. Clicking first available sessionCard.")
+    print(f"[Action]: Slot found. Session: {session_text}")
 
     # 3. Wait for UI to update, then click the NEXT button
     await page.wait_for_timeout(1000)
@@ -301,12 +404,20 @@ async def _book_slot_and_confirm(page) -> str:
     await confirm_btn.click()
     print("[Action]: CONFIRM button clicked.")
 
+    # ── Build slot details string for caller / Telegram ─────────────────
+    date_str = booked_date.strftime("%d %B %Y") if booked_date else "Unknown date"
+    locked_slot_details = f"{date_str} | {session_text}" if session_text else date_str
+    print(f"[Info]: Slot locked → {locked_slot_details}")
+
+    # ── Send Telegram alert NOW (after CONFIRM, before CAPTCHA blocks) ──
+    send_captcha_alert(locked_slot_details)
+
     # 5. Pause for captcha – wait for manual resolution
     print("[Status]: Captcha detected. Waiting for manual resolution...")
     await _wait_for_booking_captcha(page)
 
     print("[Status]: Captcha resolved. Booking flow complete.")
-    return "booked"
+    return "booked", locked_slot_details
 
 
 async def _wait_for_booking_captcha(page):
@@ -320,6 +431,7 @@ async def _wait_for_booking_captcha(page):
             state="visible", timeout=10000
         )
     except Exception:
+        print ("this is in except Exception")
         # If no modal appeared at all, assume booking went through
         return
 

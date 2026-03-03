@@ -5,6 +5,7 @@ import asyncio as _asyncio
 import calendar as _cal
 from datetime import datetime, date, timedelta
 from modules.telegramNotifier import send_captcha_alert
+from modules.bot_logger import bot_print, is_stopped, BotStoppedException, get_user_id
 
 
 # ─── Calendar selectors ────────────────────────────────────────────────────────
@@ -79,13 +80,15 @@ async def select_specific_date(page, target_date: date):
     # The specific BBDC API URL you found
     TARGET_API = "**/api/booking/c3practical/listC3PracticalSlotReleased"
 
-    print(f"\n{'=' * 55}")
-    print(f"  MODE: Specific Date  |  Target: {iso}")
-    print(f"{'=' * 55}")
+    bot_print(f"\n{'=' * 55}")
+    bot_print(f"  MODE: Specific Date  |  Target: {iso}")
+    bot_print(f"{'=' * 55}")
 
     while True:
+        if is_stopped():
+            raise BotStoppedException()
         try:
-            print("[Action]: Reloading page and waiting for API...")
+            bot_print("[Action]: Reloading page and waiting for API...")
             
             # Use expect_response to wait for the actual data from the BBDC server
             async with page.expect_response(TARGET_API, timeout=30000) as response_info:
@@ -95,7 +98,7 @@ async def select_specific_date(page, target_date: date):
             # Ensure the API returned a success (200 OK)
             response = await response_info.value
             if response.status != 200:
-                print(f"[Warning]: API returned status {response.status}. Retrying...")
+                bot_print(f"[Warning]: API returned status {response.status}. Retrying...")
                 continue
 
             # Now navigate to the month if needed
@@ -106,20 +109,20 @@ async def select_specific_date(page, target_date: date):
             await grid.wait_for(state="visible", timeout=10000)
             
             # Small "human" pause to let the UI finish rendering the slots
-            await asyncio.sleep(0.5) 
+            await _asyncio.sleep(0.5) 
 
             status, details = await _check_day_in_grid(page, grid, target_date)
 
             if status == "booked":
-                print("[Final]: Logic complete.")
+                bot_print("[Final]: Logic complete.")
                 return details
 
         except Exception as e:
-            print(f"[Error]: Something went wrong during reload/wait: {e}")
+            bot_print(f"[Error]: Something went wrong during reload/wait: {e}")
 
         # If not available, error occurred, or no slots → refresh and retry
         delay = random.randint(40, 60)
-        print(f"[Checking]: {iso} - Status: Not Available. Retrying in {delay}s...")
+        bot_print(f"[Checking]: {iso} - Status: Not Available. Retrying in {delay}s...")
         
         await _human_like_idle(page, delay)
 
@@ -134,19 +137,19 @@ async def select_date_range(page, start_date: date, end_date: date):
     """
     # ── Validation ──────────────────────────────────────────────────────────
     if start_date.month != end_date.month or start_date.year != end_date.year:
-        print("[Error]: Range must be within a single month.")
+        bot_print("[Error]: Range must be within a single month.")
         raise ValueError("Range must be within a single month.")
 
     if start_date > end_date:
-        print("[Error]: Start date must be before or equal to end date.")
+        bot_print("[Error]: Start date must be before or equal to end date.")
         raise ValueError("Start date must be <= end date.")
 
-    print(f"\n{'=' * 55}")
-    print(
+    bot_print(f"\n{'=' * 55}")
+    bot_print(
         f"  MODE: Date Range  |  "
         f"{start_date.isoformat()} → {end_date.isoformat()}"
     )
-    print(f"{'=' * 55}")
+    bot_print(f"{'=' * 55}")
 
     today = date.today()
     # Build the ordered list of candidate dates (skip past dates up-front)
@@ -170,9 +173,9 @@ async def select_whole_month(page, month: int, year: int):
     today = date.today()
     month_label = _format_month_button_label(date(year, month, 1))
 
-    print(f"\n{'=' * 55}")
-    print(f"  MODE: Whole Month  |  {month_label}  ({last_day} days)")
-    print(f"{'=' * 55}")
+    bot_print(f"\n{'=' * 55}")
+    bot_print(f"  MODE: Whole Month  |  {month_label}  ({last_day} days)")
+    bot_print(f"{'=' * 55}")
 
     candidates = [date(year, month, d) for d in range(1, last_day + 1)]
     ref_date = date(year, month, 1)
@@ -194,7 +197,7 @@ async def select_whole_month(page, month: int, year: int):
 #     4. If no date was available after a full pass, refresh and repeat.
 #     """
 #     while True:
-#         print("[Action]: Initial Refresh performed.")
+#         bot_print("[Action]: Initial Refresh performed.")
 #         await _navigate_to_month(page, ref_date)
 
 #         grid = page.locator(_GRID_SELECTOR)
@@ -206,7 +209,7 @@ async def select_whole_month(page, month: int, year: int):
 #             iso = d.isoformat()
 
 #             if d < today:
-#                 print(
+#                 bot_print(
 #                     f"[Checking]: {iso} - "
 #                     f"Status: Invalid (Past Date). Skipping."
 #                 )
@@ -215,12 +218,12 @@ async def select_whole_month(page, month: int, year: int):
 #             result = await _check_day_in_grid(page, grid, d)
 
 #             if result == "booked":
-#                 print("[Final]: Logic complete.")
+#                 bot_print("[Final]: Logic complete.")
 #                 return
 
 #             if result == "no_slots":
 #                 # Date was clicked but had no slots – continue to next
-#                 print(f"[Checking]: {iso} - No slots. Trying next date...")
+#                 bot_print(f"[Checking]: {iso} - No slots. Trying next date...")
 #                 found_any = True
 #                 continue
 
@@ -229,7 +232,7 @@ async def select_whole_month(page, month: int, year: int):
 
 #         # Full pass with no click → refresh and retry
 #         delay = random.randint(40, 60)
-#         print(
+#         bot_print(
 #             f"[Action]: No available date found in this pass. "
 #             f"Refreshing in {delay}s..."
 #         )
@@ -249,7 +252,10 @@ async def _batch_first_available(
 
     while True:
 
-        print("[Action]: Reloading and waiting for BBDC slot data...")
+        if is_stopped():
+            raise BotStoppedException()
+
+        bot_print("[Action]: Reloading and waiting for BBDC slot data...")
         try:
             # We wait for the specific API response that contains the calendar data
             async with page.expect_response(TARGET_API, timeout=30000) as response_info:
@@ -258,10 +264,10 @@ async def _batch_first_available(
             # Verify the response was successful
             resp = await response_info.value
             if resp.status != 200:
-                print(f"[Warning]: Server returned {resp.status}. Retrying...")
+                bot_print(f"[Warning]: Server returned {resp.status}. Retrying...")
                 continue
         except Exception as e:
-            print(f"[Error]: Reload/API Timeout: {e}. Retrying...")
+            bot_print(f"[Error]: Reload/API Timeout: {e}. Retrying...")
             continue
 
         await _navigate_to_month(page, ref_date)
@@ -276,24 +282,24 @@ async def _batch_first_available(
             iso = d.isoformat()
 
             if d < today:
-                print(f"[Checking]: {iso} - Status: Invalid (Past Date). Skipping.")
+                bot_print(f"[Checking]: {iso} - Status: Invalid (Past Date). Skipping.")
                 continue
 
             status, details = await _check_day_in_grid(page, grid, d)
 
             if status == "booked":
-                print("[Final]: Logic complete.")
+                bot_print("[Final]: Logic complete.")
                 return details
 
             if status == "no_slots":
-                print(f"[Checking]: {iso} - No slots. Trying next date...")
+                bot_print(f"[Checking]: {iso} - No slots. Trying next date...")
                 found_any = True
                 continue
 
             found_any = True
 
         delay = random.randint(40, 60)
-        print(
+        bot_print(
             f"[Action]: No available date found in this pass. "
             f"Waiting {delay}s before next reload..."
         )
@@ -333,20 +339,20 @@ async def _check_day_in_grid(page, grid, target_date: date) -> str:
         classes = (await span.get_attribute("class")) or ""
 
         if "disabled-text" in classes:
-            print(f"[Checking]: {iso} - Status: Not Available.")
+            bot_print(f"[Checking]: {iso} - Status: Not Available.")
             return "not_available", None
 
         # Available!
-        print(f"[Checking]: {iso} - Status: Match Found! Clicking and exiting loop.")
+        bot_print(f"[Checking]: {iso} - Status: Match Found! Clicking and exiting loop.")
         await span.click()
-        print(f"[Action]: Clicked date {iso}")
+        bot_print(f"[Action]: Clicked date {iso}")
 
         # Attempt to book a slot on this date
         status, details = await _book_slot_and_confirm(page, target_date)
         return status, details  # ("booked", details) or ("no_slots", None)
 
     # Day number not present in the grid at all
-    print(f"[Checking]: {iso} - Status: Not Available.")
+    bot_print(f"[Checking]: {iso} - Status: Not Available.")
     return "not_available", None
 
 
@@ -372,7 +378,7 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
     try:
         await slot_container.wait_for(state="visible", timeout=5000)
     except Exception:
-        print("[Error]: No slots available for this date.")
+        bot_print("[Error]: No slots available for this date.")
         return "no_slots", None
 
     # 2. Find .sessionCard elements
@@ -380,14 +386,14 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
     card_count = await cards.count()
 
     if card_count == 0:
-        print("[Error]: No slots available for this date.")
+        bot_print("[Error]: No slots available for this date.")
         return "no_slots", None
 
     # Click the first available session card & capture its text
     first_card = cards.first
     session_text = (await first_card.text_content() or "").strip()
     await first_card.click()
-    print(f"[Action]: Slot found. Session: {session_text}")
+    bot_print(f"[Action]: Slot found. Session: {session_text}")
 
     # 3. Wait for UI to update, then click the NEXT button
     await page.wait_for_timeout(1000)
@@ -395,28 +401,28 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
     next_btn = page.locator(_NEXT_BUTTON_SELECTOR)
     await next_btn.wait_for(state="visible", timeout=5000)
     await next_btn.click()
-    print("[Action]: NEXT button clicked. Proceeding to confirmation.")
+    bot_print("[Action]: NEXT button clicked. Proceeding to confirmation.")
 
     # 4. Click CONFIRM in the confirmation pop-up
     await page.wait_for_timeout(1000)
     confirm_btn = page.get_by_role("button", name="CONFIRM")
     await confirm_btn.wait_for(state="visible", timeout=5000)
     await confirm_btn.click()
-    print("[Action]: CONFIRM button clicked.")
+    bot_print("[Action]: CONFIRM button clicked.")
 
     # ── Build slot details string for caller / Telegram ─────────────────
     date_str = booked_date.strftime("%d %B %Y") if booked_date else "Unknown date"
     locked_slot_details = f"{date_str} | {session_text}" if session_text else date_str
-    print(f"[Info]: Slot locked → {locked_slot_details}")
+    bot_print(f"[Info]: Slot locked → {locked_slot_details}")
 
     # ── Send Telegram alert NOW (after CONFIRM, before CAPTCHA blocks) ──
-    send_captcha_alert(locked_slot_details)
+    send_captcha_alert(locked_slot_details, user_id=get_user_id() or "")
 
     # 5. Pause for captcha – wait for manual resolution
-    print("[Status]: Captcha detected. Waiting for manual resolution...")
+    bot_print("[Status]: Captcha detected. Waiting for manual resolution...")
     await _wait_for_booking_captcha(page)
 
-    print("[Status]: Captcha resolved. Booking flow complete.")
+    bot_print("[Status]: Captcha resolved. Booking flow complete.")
     return "booked", locked_slot_details
 
 
@@ -431,12 +437,14 @@ async def _wait_for_booking_captcha(page):
             state="visible", timeout=10000
         )
     except Exception:
-        print ("this is in except Exception")
+        bot_print("this is in except Exception")
         # If no modal appeared at all, assume booking went through
         return
 
     # Poll until the active dialog is gone (user solved the captcha)
     while True:
+        if is_stopped():
+            raise BotStoppedException()
         visible = await page.locator(".v-dialog__content--active").is_visible()
         if not visible:
             break
@@ -472,6 +480,8 @@ async def _human_like_idle(page, total_seconds: int):
     gaps = [w / total_w * total_seconds for w in weights]
 
     for idx, action in enumerate(actions):
+        if is_stopped():
+            return
         # --- idle gap before this action ---
         await _asyncio.sleep(gaps[idx])
 
@@ -541,7 +551,9 @@ async def _navigate_to_month(page, target_date: date):
     target_label = _format_month_button_label(target_date)
 
     while True:
-        print(f"[Action]: Navigating to Month: {target_label}")
+        if is_stopped():
+            raise BotStoppedException()
+        bot_print(f"[Action]: Navigating to Month: {target_label}")
 
         month_list = page.locator(_MONTH_LIST_SELECTOR)
         await month_list.wait_for(state="visible")
@@ -555,13 +567,13 @@ async def _navigate_to_month(page, target_date: date):
 
             if btn_text == target_label:
                 await btn.click()
-                print(f"[Action]: Month button clicked: {target_label}")
+                bot_print(f"[Action]: Month button clicked: {target_label}")
                 await page.wait_for_timeout(800)
                 return
 
         # Month not listed yet → refresh and retry
         delay = random.randint(40, 60)
-        print(
+        bot_print(
             f"[Checking]: Month '{target_label}' not available yet. "
             f"Refreshing in {delay}s..."
         )
@@ -590,19 +602,19 @@ def get_date_selection():
             - "month": int (1-12) or None
             - "year": int or None
     """
-    print("\n" + "=" * 50)
-    print("  DATE SELECTION FOR BOOKING")
-    print("=" * 50)
-    print("  1. Specific Date")
-    print("  2. Date Range")
-    print("  3. Whole Month")
-    print("=" * 50)
+    bot_print("\n" + "=" * 50)
+    bot_print("  DATE SELECTION FOR BOOKING")
+    bot_print("=" * 50)
+    bot_print("  1. Specific Date")
+    bot_print("  2. Date Range")
+    bot_print("  3. Whole Month")
+    bot_print("=" * 50)
 
     while True:
         choice = input("\nSelect an option (1/2/3): ").strip()
         if choice in ("1", "2", "3"):
             break
-        print("[!] Invalid choice. Please enter 1, 2, or 3.")
+        bot_print("[!] Invalid choice. Please enter 1, 2, or 3.")
 
     if choice == "1":
         return _get_specific_date()
@@ -621,21 +633,21 @@ def _get_specific_date():
     while True:
         raw = input("\nEnter the date (DD/MM): ").strip()
         if not re.match(r"^\d{2}/\d{2}$", raw):
-            print("[!] Invalid format. Please use DD/MM (e.g. 05/03)")
+            bot_print("[!] Invalid format. Please use DD/MM (e.g. 05/03)")
             continue
 
         day_str, month_str = raw.split("/")
         try:
             d = date(current_year, int(month_str), int(day_str))
         except ValueError:
-            print("[!] Invalid date. Please check the day/month values.")
+            bot_print("[!] Invalid date. Please check the day/month values.")
             continue
 
         if d < date.today():
-            print("[!] Date is in the past. Please enter a future date.")
+            bot_print("[!] Date is in the past. Please enter a future date.")
             continue
 
-        print(f"[+] Selected date: {d.strftime('%d %B %Y')}")
+        bot_print(f"[+] Selected date: {d.strftime('%d %B %Y')}")
         return {
             "type": "specific",
             "dates": [d],
@@ -653,7 +665,7 @@ def _get_date_range():
     while True:
         raw = input("\nEnter the date range (DD/MM-DD/MM): ").strip()
         if not re.match(r"^\d{2}/\d{2}-\d{2}/\d{2}$", raw):
-            print("[!] Invalid format. Please use DD/MM-DD/MM (e.g. 01/03-15/03)")
+            bot_print("[!] Invalid format. Please use DD/MM-DD/MM (e.g. 01/03-15/03)")
             continue
 
         start_str, end_str = raw.split("-")
@@ -664,18 +676,18 @@ def _get_date_range():
             start_date = date(current_year, int(s_month), int(s_day))
             end_date = date(current_year, int(e_month), int(e_day))
         except ValueError:
-            print("[!] Invalid date(s). Please check the day/month values.")
+            bot_print("[!] Invalid date(s). Please check the day/month values.")
             continue
 
         if start_date > end_date:
-            print("[!] Start date must be before or equal to end date.")
+            bot_print("[!] Start date must be before or equal to end date.")
             continue
 
         if end_date < date.today():
-            print("[!] Date range is in the past. Please enter future dates.")
+            bot_print("[!] Date range is in the past. Please enter future dates.")
             continue
 
-        print(f"[+] Selected range: {start_date.strftime('%d %B %Y')} → {end_date.strftime('%d %B %Y')}")
+        bot_print(f"[+] Selected range: {start_date.strftime('%d %B %Y')} → {end_date.strftime('%d %B %Y')}")
         return {
             "type": "range",
             "dates": [start_date, end_date],
@@ -691,7 +703,7 @@ def _get_whole_month():
     while True:
         raw = input("\nEnter the month (MM/YYYY): ").strip()
         if not re.match(r"^\d{2}/\d{4}$", raw):
-            print("[!] Invalid format. Please use MM/YYYY (e.g. 03/2026)")
+            bot_print("[!] Invalid format. Please use MM/YYYY (e.g. 03/2026)")
             continue
 
         month_str, year_str = raw.split("/")
@@ -699,17 +711,17 @@ def _get_whole_month():
         year_val = int(year_str)
 
         if month_val < 1 or month_val > 12:
-            print("[!] Month must be between 01 and 12.")
+            bot_print("[!] Month must be between 01 and 12.")
             continue
 
         # Check it's not entirely in the past
         today = date.today()
         if year_val < today.year or (year_val == today.year and month_val < today.month):
-            print("[!] That month is in the past. Please enter a current or future month.")
+            bot_print("[!] That month is in the past. Please enter a current or future month.")
             continue
 
         month_name = date(year_val, month_val, 1).strftime("%B %Y")
-        print(f"[+] Selected month: {month_name}")
+        bot_print(f"[+] Selected month: {month_name}")
         return {
             "type": "month",
             "dates": None,

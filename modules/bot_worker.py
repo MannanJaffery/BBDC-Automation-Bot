@@ -25,7 +25,13 @@ Usage (Standalone):
     bot.run()
 """
 
+
+
+
+
+
 import asyncio
+import time
 import threading
 from dotenv import load_dotenv
 from modules.bot_logger import (
@@ -51,6 +57,7 @@ class BookingBot:
         stop_event:      Optional threading.Event.  Set it to signal
                          the bot to shut down gracefully.
     """
+
 
     def __init__(
         self,
@@ -124,50 +131,105 @@ class BookingBot:
                 ).click()
 
                 bot_print(f"[Bot {self.user_id}]: Login submitted")
-                await page.wait_for_timeout(5000)
+
 
                 if is_stopped():
                     raise BotStoppedException()
 
                 # ── Login CAPTCHA ───────────────────────────────────────
                 await wait_for_captcha(page)
-                await asyncio.sleep(2)
+
 
                 if is_stopped():
                     raise BotStoppedException()
 
                 # ── Navigate to Booking > Practical ─────────────────────
-                await page.locator(
-                    "#app > div > div > nav > div.v-navigation-drawer__content > "
-                    "div.v-list.v-list.v-sheet.theme--light > div:nth-child(2) > "
-                    "div > div.v-list-group__header.v-list-item.v-list-item--link.theme--light"
-                ).click()
-                await asyncio.sleep(1)
 
+                #booking 
+                await page.locator("#app > div.v-application--wrap > div > nav > div.v-navigation-drawer__content > div.v-list.v-list.v-sheet.theme--light > div:nth-child(2) > div"
+                ).click()
+
+                await page.wait_for_timeout(1000)
+
+                #practical
                 await page.locator(
                     "#app > div > div > nav > div.v-navigation-drawer__content > "
                     "div.v-list.v-list.v-sheet.theme--light > div:nth-child(2) > "
                     "div > div.v-list-group__items > a:nth-child(2)"
                 ).click()
-                await asyncio.sleep(1)
+                await page.wait_for_timeout(2000)
 
+
+                #book slot
                 await page.locator(
+                    "#app > div.v-application--wrap > div > main > div > div > div.flex.nav-web-view.d-none.d-md-flex > div > div.web-view.d-none.d-md-block > div > div > div > div > div > div:nth-child(1) > div > div:nth-child(1) > div:nth-child(1) > div:nth-child(1) > div > button > span"
+                ).click()
+                await page.wait_for_timeout(1000)
+
+
+                #book without a fixed instructor (radio button)
+                _RADIO_SELECTOR = (
+                    "#app > div.v-dialog__content.v-dialog__content--active > div > div > "
+                    "div.InstrutorTypeList > div > div > div.v-input__slot > div > "
+                    "div:nth-child(1) > div > div"
+                )
+                _RADIO_ACTIVE_SELECTOR = (
+                    "#app > div.v-dialog__content.v-dialog__content--active > div > div > "
+                    "div.InstrutorTypeList > div > div > div.v-input__slot > div > "
+                    "div.v-radio.theme--light.v-item--active > div > div"
+                )
+
+                radio_btn = page.locator(_RADIO_SELECTOR)
+                await radio_btn.wait_for(state="visible", timeout=10000)
+                await radio_btn.click()
+                await page.wait_for_timeout(500)
+
+                # Verify the radio is now active; re-click if not
+                active_radio = page.locator(_RADIO_ACTIVE_SELECTOR)
+                if not await active_radio.is_visible():
+                    bot_print(f"[Bot {self.user_id}]: Re-clicking radio to ensure selection...")
+                    await radio_btn.click()
+                    await page.wait_for_timeout(500)
+
+                #next button after it becomes available
+                next_btn = page.get_by_role("button", name="NEXT")
+                await next_btn.wait_for(state="visible", timeout=10000)
+
+                # Wait until NEXT button is enabled (not disabled/loading)
+                await page.wait_for_function(
+                    """() => {
+                        const buttons = [...document.querySelectorAll('button')];
+                        const next = buttons.find(b => b.textContent.trim().includes('NEXT'));
+                        return next && !next.disabled
+                            && !next.classList.contains('v-btn--disabled')
+                            && !next.classList.contains('v-btn--loading');
+                    }""",
+                    timeout=10000,
+                )
+
+                bot_print(f"[Bot {self.user_id}]: Clicking NEXT...")
+
+                # Click NEXT and wait for the API response that loads the calendar
+                CALENDAR_API = "**/api/booking/c3practical/listC3PracticalSlotReleased"
+                try:
+                    async with page.expect_response(CALENDAR_API, timeout=30000) as resp_info:
+                        await next_btn.click()
+                    response = await resp_info.value
+                    bot_print(f"[Bot {self.user_id}]: Calendar API responded (status {response.status})")
+                except Exception:
+                    # If the specific API isn't called, fall back to networkidle
+                    bot_print(f"[Bot {self.user_id}]: Waiting for page to settle...")
+                    await page.wait_for_load_state("networkidle")
+
+                # Wait for the calendar page elements to confirm navigation succeeded
+                calendar_selector = (
                     "#app > div > div > main > div > div > "
                     "div.flex.nav-web-view.d-none.d-md-flex > div > "
-                    "div.web-view.d-none.d-md-block > div > div > div > "
-                    "div > div > div:nth-child(1) > div > div:nth-child(1) > "
-                    "div:nth-child(1) > div:nth-child(1) > div > button"
-                ).click()
-                await asyncio.sleep(2)
-
-                await page.locator(
-                    "#app > div.v-dialog__content.v-dialog__content--active > "
-                    "div > div > div.InstrutorTypeList > div > div > "
-                    "div.v-input__slot > div > div:nth-child(1) > div > div"
-                ).click()
-                await asyncio.sleep(1)
-
-                await page.get_by_role("button", name="NEXT").click()
+                    "div.web-view.d-none.d-md-block > div.row"
+                )
+                await page.locator(calendar_selector).wait_for(state="visible", timeout=15000)
+                await page.wait_for_timeout(1000)
+                bot_print(f"[Bot {self.user_id}]: Calendar page loaded.")
 
                 if is_stopped():
                     raise BotStoppedException()

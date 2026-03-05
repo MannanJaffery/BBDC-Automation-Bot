@@ -1,9 +1,12 @@
 import re
+import os
 import time
+import base64
 import random
 import asyncio as _asyncio
 import calendar as _cal
 from datetime import datetime, date, timedelta
+from openai import AsyncOpenAI
 from modules.telegramNotifier import send_captcha_alert
 from modules.bot_logger import bot_print, is_stopped, BotStoppedException, get_user_id
 
@@ -419,7 +422,7 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
     send_captcha_alert(locked_slot_details, user_id=get_user_id() or "")
 
     # 5. Pause for captcha – wait for manual resolution
-    bot_print("[Status]: Captcha detected. Waiting for manual resolution...")
+    bot_print("[Status]: Captcha detected. Waiting for automated second captcha while booking")
     await _wait_for_booking_captcha(page)
 
     bot_print("[Status]: Captcha resolved. Booking flow complete.")
@@ -428,27 +431,142 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
 
 async def _wait_for_booking_captcha(page):
     """
-    Block until the user solves the captcha modal that appears after
-    clicking CONFIRM. Polls every second for the modal to disappear.
+    Automatically solves the booking CAPTCHA modal using GPT-4o-mini vision.
+
+    1. Waits for the captcha dialog to appear.
+    2. Screenshots the captcha image and sends it to GPT-4o-mini.
+    3. Fills the answer into #input-256 and clicks CONFIRM.
+    4. Retries up to 3 times, clicking the image to refresh between attempts.
     """
-    # Wait for the captcha container to appear
+    MAX_ATTEMPTS = 3
+
+    # _CAPTCHA_IMG_CONTAINER = ("#app > div:nth-child(6) > div > div > div:nth-child(2) > div > div.v-responsive__content"
+    # )
+
+    client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+    top_dialog = page.locator(".v-dialog--active").last
+    captcha_div = top_dialog.locator(".v-responsive__content")
+
+    bot_print("[Captcha]: Waiting for top-most captcha popup...")
+    # Wait for the captcha dialog to appear
     try:
-        await page.locator(".v-dialog__content--active").wait_for(
-            state="visible", timeout=10000
-        )
+        # await page.locator(".v-dialog__content--active").wait_for(    #this is wrong currently
+        #     state="visible", timeout=10000
+        # )
+
+        await captcha_div.wait_for(state="visible", timeout=10000)
+
+        await _asyncio.sleep(1)
+
     except Exception:
-        bot_print("this is in except Exception")
-        # If no modal appeared at all, assume booking went through
+        bot_print("Second Captcha not found")
         return
 
-    # Poll until the active dialog is gone (user solved the captcha)
-    while True:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+
         if is_stopped():
             raise BotStoppedException()
-        visible = await page.locator(".v-dialog__content--active").is_visible()
-        if not visible:
-            break
-        await _asyncio.sleep(1)
+
+        bot_print(f"[Captcha]: Attempt {attempt}/{MAX_ATTEMPTS} – capturing image...")
+
+        # The captcha is rendered directly in this div (no <img> inside)
+
+        # Screenshot the div itself
+        image_bytes = await captcha_div.screenshot()
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+
+        if is_stopped():
+            raise BotStoppedException()
+
+        # Send to GPT-4o-mini for OCR
+        bot_print("[Captcha]: Sending image to AI model...")
+        response = await client.chat.completions.create(
+            model="gpt-5-mini",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Extract the alphanumeric (case sensitive) text from this image.Be very sure about it, it should be exact "
+                                "Return only the text and nothing else."
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/png;base64,{b64}",
+                            },
+                        },
+                    ],
+                }
+            ],
+        )
+        captcha_text = response.choices[0].message.content.strip()
+        bot_print(f"[Captcha]: Model returned: {captcha_text}")
+
+        if is_stopped():
+            raise BotStoppedException()
+
+        # Fill the answer and click CONFIRM
+        input_field = top_dialog.get_by_label("Captcha")
+        await input_field.fill("")
+        await input_field.fill(captcha_text)
+        await _asyncio.sleep(3)
+        await top_dialog.get_by_role("button", name="CONFIRM").click()
+
+        bot_print("[Captcha]: CONFIRM clicked for the second captcha. Checking result...")
+
+        # Wait for the page to react
+        await _asyncio.sleep(5)
+
+        if is_stopped():
+            raise BotStoppedException()
+
+        # Check if the dialog has disappeared (success)
+        if not await captcha_div.is_visible():
+            bot_print("[Captcha Second]: Solved successfully and not visible now!")
+            await _asyncio.sleep(5) #waiting here just in case
+            # --- FINAL SUCCESS POP-UP HANDLER ---
+            bot_print("[Final]: Captcha accepted. Waiting for the Success Pop-up...")
+
+            try:
+                # 1. Target the only active dialog remaining
+                success_dialog = page.locator(".v-dialog--active").last
+                
+                # 2. Wait for the 'CLOSE' button to appear (it usually takes a second for the server to reply)
+                # We use a 10s timeout to account for server lag after the captcha
+                close_btn = success_dialog.get_by_role("button", name="CLOSE").first
+                await close_btn.wait_for(state="visible", timeout=10000)
+                
+                bot_print("[Final]: Success Pop-up in wich we have to close confirmed. Clicking CLOSE to finish.")
+                
+                # 3. Click the button and wait for the dialog to disappear
+                await close_btn.click()
+                await success_dialog.wait_for(state="hidden", timeout=5000)
+                
+                # 4. Final safety sleep: Let the page refresh/redirect before killing the browser
+                bot_print("[Final]: Booking finalized. Waiting for page refresh...")
+                await _asyncio.sleep(5) 
+
+                bot_print("now returning after closing the last dialog box")
+                await _asyncio.sleep(5) #last wait
+                return
+
+            except Exception as e:
+                bot_print(f"[Warning]: The final CLOSE pop-up didn't appear as expected: {e}")
+                # Always take a screenshot if the final step fails
+                await page.screenshot(path="final_step_debug.png")
+                return
+
+        # Still visible – click the captcha div to refresh it, then retry
+        bot_print(f"[Captcha Second]: Still visible after attempt {attempt}. Refreshing captcha...")
+        await captcha_div.click()
+        await _asyncio.sleep(1.5)
+
+    bot_print(f"[Captcha Second]: Failed to solve after {MAX_ATTEMPTS} attempts.")
 
 
 # ── Human-like idle behaviour (booking page only) ─────────────────────────────

@@ -1,27 +1,97 @@
 import asyncio
+import base64
+import os
+from openai import AsyncOpenAI
 from modules.bot_logger import bot_print, is_stopped, BotStoppedException
+
+MAX_ATTEMPTS = 3
+
+
+async def _solve_captcha_image(client: AsyncOpenAI, image_bytes: bytes) -> str:
+    """Send a captcha screenshot to gpt-4o-mini and return the extracted text."""
+    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    response = await client.chat.completions.create(
+        model="gpt-5-mini",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Extract the alphanumeric (case sensitive) text from this image.Be very sure about it, it should be exact "
+                            "Return only the alphanumeric characters and nothing else."
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/png;base64,{b64}",
+                        },
+                    },
+                ],
+            }
+        ],
+    )
+    return response.choices[0].message.content.strip()
 
 
 async def wait_for_captcha(page):
     """
-    Waits for the user to manually solve the captcha and submit it.
-    Detects completion by waiting for the captcha container or login page to disappear.
+    Automatically solves the login CAPTCHA using GPT-4o-mini vision.
+
+    1. Waits for the captcha image inside .v-responsive__content.
+    2. Screenshots the image element and sends it to the model.
+    3. Fills the answer into #input-79 and clicks 'Verify'.
+    4. Retries up to MAX_ATTEMPTS times if the captcha is still visible.
     """
-    bot_print("[*] Captcha detected. Please solve it manually in the browser...")
+    
+    client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
-    # Wait until the captcha container is no longer visible (i.e. user solved & submitted)
     try:
-        await page.locator(".v-responsive__content").first.wait_for(state="visible", timeout=15000)
-        bot_print("[*] Waiting for you to solve the captcha...")
+        captcha_container = page.locator(".v-responsive__content").first
+        await captcha_container.wait_for(state="visible", timeout=15000)
+        bot_print("[*] Captcha detected. Solving automatically...")
 
-        # Poll until the captcha is gone (user solved it) or URL changes
-        while True:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
             if is_stopped():
                 raise BotStoppedException()
-            captcha_visible = await page.locator(".v-responsive__content").first.is_visible()
-            if not captcha_visible:
-                bot_print("[+] Captcha solved! Continuing...")
-                break
-            await asyncio.sleep(1)
+
+            bot_print(f"[*] Attempt {attempt}/{MAX_ATTEMPTS}: Capturing captcha image...")
+
+            # Screenshot the captcha image element
+            image_bytes = await captcha_container.screenshot()
+
+            # Send to GPT-4o-mini for OCR
+            captcha_text = await _solve_captcha_image(client, image_bytes)
+            bot_print(f"[*] Model returned: {captcha_text}")
+
+            if is_stopped():
+                raise BotStoppedException()
+
+            # Fill the answer and click verify
+            input_field = page.get_by_label("Captcha")
+            await input_field.fill("")
+            await input_field.fill(captcha_text)
+            await page.get_by_role("button", name="Verify").click()
+
+            # Wait a moment for the page to react
+            await asyncio.sleep(2)
+
+            if is_stopped():
+                raise BotStoppedException()
+
+            # Check if captcha is gone
+            if not await captcha_container.is_visible():
+                bot_print("[+] Captcha solved successfully!")
+                return
+
+            bot_print(f"[!] Captcha still visible after attempt {attempt}. Retrying...")
+
+        # Exhausted all attempts
+        bot_print(f"[!] Failed to solve captcha after {MAX_ATTEMPTS} attempts.")
+
+    except BotStoppedException:
+        raise
     except Exception as e:
-        bot_print(f"[!] Error while waiting for captcha: {e}")
+        bot_print(f"[!] Error during captcha solving: {e}")

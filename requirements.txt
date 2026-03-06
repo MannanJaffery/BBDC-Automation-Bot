@@ -1,4 +1,5 @@
 python-dotenv
 playwright
+playwright-stealth
 openai
 requests

@@ -17,6 +17,11 @@ class BotStoppedException(Exception):
     pass
 
 
+class SessionKickedException(Exception):
+    """Raised when the server drops the session and redirects to login."""
+    pass
+
+
 _lock = threading.Lock()
 _registry = {}  # thread-ident -> {"callback": callable, "stop": Event, "user_id": str}
 

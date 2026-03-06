@@ -1,6 +1,5 @@
 import re
 import os
-import time
 import base64
 import random
 import asyncio as _asyncio
@@ -8,7 +7,7 @@ import calendar as _cal
 from datetime import datetime, date, timedelta
 from openai import AsyncOpenAI
 from modules.telegramNotifier import send_captcha_alert
-from modules.bot_logger import bot_print, is_stopped, BotStoppedException, get_user_id
+from modules.bot_logger import bot_print, is_stopped, BotStoppedException, SessionKickedException, get_user_id
 
 
 # ─── Calendar selectors ────────────────────────────────────────────────────────
@@ -52,6 +51,9 @@ _MONTH_MAP = {
 
 _REVERSE_MONTH_MAP = {v: k for k, v in _MONTH_MAP.items()}
 
+# ─── Session / API state (module-level so it persists across calls) ─────────
+_TARGET_API = "**/api/booking/c3practical/listC3PracticalSlotReleased*"
+
 
 # ─── Calendar interaction ──────────────────────────────────────────────────────
 
@@ -75,13 +77,11 @@ _REVERSE_MONTH_MAP = {v: k for k, v in _MONTH_MAP.items()}
 async def select_specific_date(page, target_date: date):
     """
     Mode 1 – Fixed / Specific Date.
-    Uses API response interception to ensure BBDC data is loaded before checking the grid.
+    Relies on _navigate_to_month's soft-refresh strategy for session
+    maintenance, API data loading, and page reloads.
     """
     _validate_not_past(target_date)
     iso = target_date.isoformat()
-    
-    # The specific BBDC API URL you found
-    TARGET_API = "**/api/booking/c3practical/listC3PracticalSlotReleased"
 
     bot_print(f"\n{'=' * 55}")
     bot_print(f"  MODE: Specific Date  |  Target: {iso}")
@@ -90,29 +90,21 @@ async def select_specific_date(page, target_date: date):
     while True:
         if is_stopped():
             raise BotStoppedException()
-        try:
-            bot_print("[Action]: Reloading page and waiting for API...")
-            
-            # Use expect_response to wait for the actual data from the BBDC server
-            async with page.expect_response(TARGET_API, timeout=30000) as response_info:
-                # We use default wait (load) instead of domcontentloaded for safety
-                await page.reload()
-            
-            # Ensure the API returned a success (200 OK)
-            response = await response_info.value
-            if response.status != 200:
-                bot_print(f"[Warning]: API returned status {response.status}. Retrying...")
-                continue
 
-            # Now navigate to the month if needed
+        if "login" in page.url:
+            bot_print("[Error]: Server dropped session. Redirected to login.")
+            raise SessionKickedException("Kicked to login page.")
+
+        try:
+            # Navigate to the correct month (handles soft-refresh / API wait / session reloads)
             await _navigate_to_month(page, target_date)
 
-            # Wait for the visual grid to actually appear
+            # Wait for the visual grid to appear
             grid = page.locator(_GRID_SELECTOR)
             await grid.wait_for(state="visible", timeout=10000)
-            
-            # Small "human" pause to let the UI finish rendering the slots
-            await _asyncio.sleep(0.5) 
+
+            # Small "human" pause to let the UI finish rendering
+            await _asyncio.sleep(0.5)
 
             status, details = await _check_day_in_grid(page, grid, target_date)
 
@@ -120,13 +112,14 @@ async def select_specific_date(page, target_date: date):
                 bot_print("[Final]: Logic complete.")
                 return details
 
+        except BotStoppedException:
+            raise
         except Exception as e:
-            bot_print(f"[Error]: Something went wrong during reload/wait: {e}")
+            bot_print(f"[Error]: Something went wrong: {e}")
 
-        # If not available, error occurred, or no slots → refresh and retry
+        # Not available or no slots → idle and retry
         delay = random.randint(40, 60)
         bot_print(f"[Checking]: {iso} - Status: Not Available. Retrying in {delay}s...")
-        
         await _human_like_idle(page, delay)
 
 
@@ -249,62 +242,56 @@ async def _batch_first_available(
 ):
     """
     Shared engine for Date Range and Whole Month modes.
-    Updated with API-aware reloading to prevent exceptions.
+    Relies on _navigate_to_month's soft-refresh strategy for session
+    maintenance, API data loading, and page reloads.
     """
-    TARGET_API = "**/api/booking/c3practical/listC3PracticalSlotReleased"
-
     while True:
-
         if is_stopped():
             raise BotStoppedException()
 
-        bot_print("[Action]: Reloading and waiting for BBDC slot data...")
+        if "login" in page.url:
+            bot_print("[Error]: Server dropped session. Redirected to login.")
+            raise SessionKickedException("Kicked to login page.")
+
         try:
-            # We wait for the specific API response that contains the calendar data
-            async with page.expect_response(TARGET_API, timeout=30000) as response_info:
-                await page.reload() 
-            
-            # Verify the response was successful
-            resp = await response_info.value
-            if resp.status != 200:
-                bot_print(f"[Warning]: Server returned {resp.status}. Retrying...")
-                continue
+            # Navigate to the correct month (handles soft-refresh / API wait / session reloads)
+            await _navigate_to_month(page, ref_date)
+
+            grid = page.locator(_GRID_SELECTOR)
+            await grid.wait_for(state="visible", timeout=10000)
+
+            # Small pause to let the UI finish rendering
+            await _asyncio.sleep(0.5)
+
+            for d in candidates:
+                if is_stopped():
+                    raise BotStoppedException()
+
+                iso = d.isoformat()
+
+                if d < today:
+                    bot_print(f"[Checking]: {iso} - Status: Invalid (Past Date). Skipping.")
+                    continue
+
+                status, details = await _check_day_in_grid(page, grid, d)
+
+                if status == "booked":
+                    bot_print("[Final]: Logic complete.")
+                    return details
+
+                if status == "no_slots":
+                    bot_print(f"[Checking]: {iso} - No slots. Trying next date...")
+                    continue
+
+        except BotStoppedException:
+            raise
         except Exception as e:
-            bot_print(f"[Error]: Reload/API Timeout: {e}. Retrying...")
-            continue
-
-        await _navigate_to_month(page, ref_date)
-
-        grid = page.locator(_GRID_SELECTOR)
-        await grid.wait_for(state="visible")
-      
-        await page.wait_for_timeout(500)
-
-        found_any = False
-        for d in candidates:
-            iso = d.isoformat()
-
-            if d < today:
-                bot_print(f"[Checking]: {iso} - Status: Invalid (Past Date). Skipping.")
-                continue
-
-            status, details = await _check_day_in_grid(page, grid, d)
-
-            if status == "booked":
-                bot_print("[Final]: Logic complete.")
-                return details
-
-            if status == "no_slots":
-                bot_print(f"[Checking]: {iso} - No slots. Trying next date...")
-                found_any = True
-                continue
-
-            found_any = True
+            bot_print(f"[Error]: Something went wrong: {e}")
 
         delay = random.randint(40, 60)
         bot_print(
             f"[Action]: No available date found in this pass. "
-            f"Waiting {delay}s before next reload..."
+            f"Waiting {delay}s before next check..."
         )
         await _human_like_idle(page, delay)
 
@@ -347,7 +334,7 @@ async def _check_day_in_grid(page, grid, target_date: date) -> str:
 
         # Available!
         bot_print(f"[Checking]: {iso} - Status: Match Found! Clicking and exiting loop.")
-        await span.click()
+        await span.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
         bot_print(f"[Action]: Clicked date {iso}")
 
         # Attempt to book a slot on this date
@@ -395,7 +382,7 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
     # Click the first available session card & capture its text
     first_card = cards.first
     session_text = (await first_card.text_content() or "").strip()
-    await first_card.click()
+    await first_card.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
     bot_print(f"[Action]: Slot found. Session: {session_text}")
 
     # 3. Wait for UI to update, then click the NEXT button
@@ -403,14 +390,14 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
 
     next_btn = page.locator(_NEXT_BUTTON_SELECTOR)
     await next_btn.wait_for(state="visible", timeout=5000)
-    await next_btn.click()
+    await next_btn.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
     bot_print("[Action]: NEXT button clicked. Proceeding to confirmation.")
 
     # 4. Click CONFIRM in the confirmation pop-up
     await page.wait_for_timeout(1000)
     confirm_btn = page.get_by_role("button", name="CONFIRM")
     await confirm_btn.wait_for(state="visible", timeout=5000)
-    await confirm_btn.click()
+    await confirm_btn.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
     bot_print("[Action]: CONFIRM button clicked.")
 
     # ── Build slot details string for caller / Telegram ─────────────────
@@ -515,7 +502,7 @@ async def _wait_for_booking_captcha(page):
         await input_field.fill("")
         await input_field.fill(captcha_text)
         await _asyncio.sleep(3)
-        await top_dialog.get_by_role("button", name="CONFIRM").click()
+        await top_dialog.get_by_role("button", name="CONFIRM").click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
 
         bot_print("[Captcha]: CONFIRM clicked for the second captcha. Checking result...")
 
@@ -544,7 +531,7 @@ async def _wait_for_booking_captcha(page):
                 bot_print("[Final]: Success Pop-up in wich we have to close confirmed. Clicking CLOSE to finish.")
                 
                 # 3. Click the button and wait for the dialog to disappear
-                await close_btn.click()
+                await close_btn.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
                 await success_dialog.wait_for(state="hidden", timeout=5000)
                 
                 # 4. Final safety sleep: Let the page refresh/redirect before killing the browser
@@ -563,31 +550,32 @@ async def _wait_for_booking_captcha(page):
 
         # Still visible – click the captcha div to refresh it, then retry
         bot_print(f"[Captcha Second]: Still visible after attempt {attempt}. Refreshing captcha...")
-        await captcha_div.click()
+        await captcha_div.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
         await _asyncio.sleep(1.5)
 
     bot_print(f"[Captcha Second]: Failed to solve after {MAX_ATTEMPTS} attempts.")
 
 
 # ── Human-like idle behaviour (booking page only) ─────────────────────────────
-
 async def _human_like_idle(page, total_seconds: int):
     """
-    Fill *total_seconds* of idle time with gentle, randomised scrolls
-    and tiny mouse drifts so the wait period looks like a human casually
-    watching the page.  No elements are clicked or interacted with.
+    Fill *total_seconds* of idle time with gentle, asymmetric scrolls
+    and jittery mouse drifts. Breaks mechanical symmetry to avoid WAF detection.
     """
     viewport = page.viewport_size or {"width": 1280, "height": 720}
     vw, vh = viewport["width"], viewport["height"]
     margin = 80
+    
     # Start the cursor somewhere near the centre
     cx = vw // 2 + random.randint(-60, 60)
     cy = vh // 2 + random.randint(-40, 40)
 
-    # 1-2 gentle scroll actions + 2-4 small mouse drifts
+    # NEW: Added 'pause' to simulate reading. 
+    # Adjusted ratio so it doesn't look hyperactive.
     actions: list[str] = (
         ["scroll"] * random.randint(1, 2)
-        + ["mouse"] * random.randint(2, 4)
+        + ["mouse"] * random.randint(1, 3)
+        + ["pause"] * random.randint(1, 2)
     )
     random.shuffle(actions)
 
@@ -600,43 +588,67 @@ async def _human_like_idle(page, total_seconds: int):
     for idx, action in enumerate(actions):
         if is_stopped():
             return
+        
         # --- idle gap before this action ---
         await _asyncio.sleep(gaps[idx])
 
         if action == "scroll":
-            scroll_px = random.randint(80, 200)
-            steps = random.randint(3, 6)
-            step_size = scroll_px // steps
+            # Asymmetric scroll: Random distance, biased to scroll down
+            scroll_px = random.randint(150, 450)
+            direction = random.choice([1, 1, -1])  # 66% chance to scroll down
+            steps = random.randint(4, 8)
+            step_size = (scroll_px // steps) * direction
 
-            # Slowly scroll down
+            # Slowly scroll
             for _ in range(steps):
                 await page.mouse.wheel(0, step_size)
-                await _asyncio.sleep(random.uniform(0.08, 0.25))
+                await _asyncio.sleep(random.uniform(0.05, 0.25))
 
-            # Small pause at the bottom
-            await _asyncio.sleep(random.uniform(0.4, 1.2))
+            # "Reading" pause at the end of the scroll
+            await _asyncio.sleep(random.uniform(0.8, 2.5))
 
-            # Slowly scroll back up
-            for _ in range(steps):
-                await page.mouse.wheel(0, -step_size)
-                await _asyncio.sleep(random.uniform(0.08, 0.25))
+            # Asymmetric return: Only scroll back 35% of the time, and rarely the same amount
+            if random.random() < 0.35:
+                return_steps = random.randint(2, 5)
+                # Randomize the return distance so it doesn't match the scroll_px
+                return_size = (random.randint(50, scroll_px) // return_steps) * (direction * -1)
+                
+                for _ in range(return_steps):
+                    await page.mouse.wheel(0, return_size)
+                    await _asyncio.sleep(random.uniform(0.05, 0.25))
 
         elif action == "mouse":
-            # 2-4 tiny, slow cursor movements
+            # 2-4 slow, heavy cursor movements
             for _ in range(random.randint(2, 4)):
-                cx = max(margin, min(vw - margin,
-                                     cx + random.randint(-45, 45)))
-                cy = max(margin, min(vh - margin,
-                                     cy + random.randint(-35, 35)))
-                await page.mouse.move(
-                    cx, cy, steps=random.randint(6, 15)
-                )
-                await _asyncio.sleep(random.uniform(0.25, 0.7))
+                # Larger, sweeping movements rather than tight boxes
+                cx = max(margin, min(vw - margin, cx + random.randint(-200, 200)))
+                cy = max(margin, min(vh - margin, cy + random.randint(-150, 150)))
+                
+                # Higher steps parameter mimics friction/hand resistance
+                await page.mouse.move(cx, cy, steps=random.randint(20, 45))
+                
+                # The "Hand Settle" Jitter: Tiny wiggle at the end of the move
+                if random.random() < 0.5:
+                    await page.mouse.move(
+                        cx + random.randint(-4, 4), 
+                        cy + random.randint(-4, 4), 
+                        steps=random.randint(2, 5)
+                    )
+                
+                await _asyncio.sleep(random.uniform(0.3, 1.2))
+                
+        elif action == "pause":
+            # Simulates staring at the screen (doing absolutely nothing)
+            # The heavy lifting for the wait is handled by the gaps array, 
+            # so we just add a tiny micro-sleep here.
+            await _asyncio.sleep(random.uniform(0.5, 1.5))
 
     # --- remaining gap after the last action ---
     await _asyncio.sleep(gaps[-1])
 
 
+
+    
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 def _validate_not_past(d: date):
@@ -658,19 +670,29 @@ def _format_month_button_label(target_date: date) -> str:
     return f"{abbr}'{short_year}"
 
 
+# ── Add this near your other global variables at the top of the file ──
+_NAV_STATE = {"found_counter": 0, "missing_counter": 0}
+
+
 async def _navigate_to_month(page, target_date: date):
     """
     Wait for the month-list bar to render, then click the button whose
     label matches the target month/year (e.g. "SEP'26").
 
-    If the month button is not present, refresh the page with a random
-    10-30 s delay and keep retrying indefinitely until it appears.
+    Uses a 'Hybrid Cycle' strategy: balances API pokes with occasional
+    page reloads to avoid WAF detection while still catching new month
+    drops.  A loop counter tracks consecutive misses/finds; after 3, a full
+    page reload is performed.
     """
     target_label = _format_month_button_label(target_date)
+    
+    # We removed the local missing_counter and found_counter from here 
+    # so they don't get destroyed when the function returns.
 
     while True:
         if is_stopped():
             raise BotStoppedException()
+
         bot_print(f"[Action]: Navigating to Month: {target_label}")
 
         month_list = page.locator(_MONTH_LIST_SELECTOR)
@@ -679,24 +701,98 @@ async def _navigate_to_month(page, target_date: date):
         buttons = month_list.locator("button")
         count = await buttons.count()
 
+        # ── Scan for target month and collect other buttons ─────────────
+        target_btn = None
+        other_buttons = []
+
         for i in range(count):
+            if is_stopped():
+                raise BotStoppedException()
             btn = buttons.nth(i)
             btn_text = (await btn.text_content() or "").strip().upper()
-
             if btn_text == target_label:
-                await btn.click()
-                bot_print(f"[Action]: Month button clicked: {target_label}")
-                await page.wait_for_timeout(800)
-                return
+                target_btn = btn
+            else:
+                other_buttons.append(btn)
 
-        # Month not listed yet → refresh and retry
-        delay = random.randint(40, 60)
-        bot_print(
-            f"[Checking]: Month '{target_label}' not available yet. "
-            f"Refreshing in {delay}s..."
-        )
-        await _human_like_idle(page, delay)
-        await page.reload(wait_until="domcontentloaded")
+        # ── State 1: Target found ───────────────────────────────────────
+        if target_btn is not None:
+            _NAV_STATE["found_counter"] += 1
+
+            if _NAV_STATE["found_counter"] >= 3:
+                bot_print(
+                    f"[Hybrid]: Month found {_NAV_STATE['found_counter']} times. "
+                    f"Performing full page reload to keep session alive..."
+                )
+                await page.reload(wait_until="load")
+                _NAV_STATE["found_counter"] = 0
+                continue
+
+            # Un-cache the UI by poking a random other month first
+            if other_buttons:
+                poke_btn = random.choice(other_buttons)
+                poke_text = (await poke_btn.text_content() or "").strip()
+                bot_print(f"[Soft-Poke]: Poking '{poke_text}' before target to keep session alive.")
+                
+                try:
+                    async with page.expect_response(_TARGET_API, timeout=1000):
+                        await poke_btn.click(
+                            position={"x": random.randint(3, 10), "y": random.randint(3, 10)}
+                        )
+                except Exception:
+                    pass  # timeout is expected for the un-cache poke
+                
+                # CRITICAL BUG FIX: Wait 1.5s so the network request actually fires!
+                await _asyncio.sleep(1.5)
+
+            # Click the target month and wait for API data
+            try:
+                async with page.expect_response(_TARGET_API, timeout=10000):
+                    await target_btn.click(
+                        position={"x": random.randint(3, 10), "y": random.randint(3, 10)}
+                    )
+            except Exception as e:
+                bot_print(f"[Warning]: API wait timed out after target click: {e}")
+
+            bot_print(f"[Action]: Month button clicked: {target_label}")
+            await _asyncio.sleep(0.5)
+            return
+
+        # ── State 2: Target missing ─────────────────────────────────────
+        _NAV_STATE["missing_counter"] += 1
+        _NAV_STATE["found_counter"] = 0
+
+        if _NAV_STATE["missing_counter"] >= 3:
+            # Full reload to check for new UI drops
+            bot_print(
+                f"[Hybrid]: {_NAV_STATE['missing_counter']} consecutive misses. "
+                f"Performing full page reload..."
+            )
+            await page.reload(wait_until="load")
+            _NAV_STATE["missing_counter"] = 0
+        else:
+            # Soft Poke: click a random month to keep the session alive
+            if other_buttons:
+                poke_btn = random.choice(other_buttons)
+                poke_text = (await poke_btn.text_content() or "").strip()
+                try:
+                    async with page.expect_response(_TARGET_API, timeout=1000):
+                        await poke_btn.click(
+                            position={"x": random.randint(3, 10), "y": random.randint(3, 10)}
+                        )
+                except Exception:
+                    pass  # timeout is expected for soft pokes
+                bot_print(
+                    f"[Soft-Poke]: Month '{target_label}' not available. "
+                    f"Poked '{poke_text}' to keep session alive."
+                )
+            else:
+                bot_print(
+                    f"[Soft-Poke]: Month '{target_label}' not available "
+                    f"and no other months found."
+                )
+
+        await _human_like_idle(page, random.randint(40, 60))
 
 
 # ── Legacy wrapper (kept for backward compatibility) ───────────────────────────

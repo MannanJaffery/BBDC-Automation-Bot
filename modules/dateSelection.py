@@ -670,24 +670,20 @@ def _format_month_button_label(target_date: date) -> str:
     return f"{abbr}'{short_year}"
 
 
-# ── Add this near your other global variables at the top of the file ──
-_NAV_STATE = {"found_counter": 0, "missing_counter": 0}
+import threading
+_NAV_STATES_LOCK = threading.Lock()
+_NAV_STATES = {}
+def _get_nav_state():
+    tid = threading.current_thread().ident
+    with _NAV_STATES_LOCK:
+        if tid not in _NAV_STATES:
+            _NAV_STATES[tid] = {"found_counter": 0, "missing_counter": 0}
+    return _NAV_STATES[tid]
 
 
 async def _navigate_to_month(page, target_date: date):
-    """
-    Wait for the month-list bar to render, then click the button whose
-    label matches the target month/year (e.g. "SEP'26").
-
-    Uses a 'Hybrid Cycle' strategy: balances API pokes with occasional
-    page reloads to avoid WAF detection while still catching new month
-    drops.  A loop counter tracks consecutive misses/finds; after 3, a full
-    page reload is performed.
-    """
     target_label = _format_month_button_label(target_date)
-    
-    # We removed the local missing_counter and found_counter from here 
-    # so they don't get destroyed when the function returns.
+    state = _get_nav_state()
 
     while True:
         if is_stopped():
@@ -696,96 +692,84 @@ async def _navigate_to_month(page, target_date: date):
         bot_print(f"[Action]: Navigating to Month: {target_label}")
 
         month_list = page.locator(_MONTH_LIST_SELECTOR)
-        await month_list.wait_for(state="visible")
+        await month_list.wait_for(state="visible", timeout=15000)
+
+        await page.wait_for_timeout(2000)  # Give Vue 2s to render all buttons
 
         buttons = month_list.locator("button")
         count = await buttons.count()
 
-        # ── Scan for target month and collect other buttons ─────────────
         target_btn = None
         other_buttons = []
 
-        for i in range(count):
-            if is_stopped():
-                raise BotStoppedException()
-            btn = buttons.nth(i)
-            btn_text = (await btn.text_content() or "").strip().upper()
-            if btn_text == target_label:
-                target_btn = btn
-            else:
-                other_buttons.append(btn)
+        # ── Scan for target month and collect other buttons ─────────────
+        try:
+            for i in range(count):
+                if is_stopped():
+                    raise BotStoppedException()
+                btn = buttons.nth(i)
+                btn_text = (await btn.text_content(timeout=2000) or "").strip().upper()
+                if btn_text == target_label:
+                    target_btn = btn
+                else:
+                    other_buttons.append(btn)
+        except Exception:
+            # DOM detached mid-scan. Restart loop safely.
+            continue
 
         # ── State 1: Target found ───────────────────────────────────────
         if target_btn is not None:
-            _NAV_STATE["found_counter"] += 1
+            state["found_counter"] += 1
+            state["missing_counter"] = 0
 
-            if _NAV_STATE["found_counter"] >= 3:
-                bot_print(
-                    f"[Hybrid]: Month found {_NAV_STATE['found_counter']} times. "
-                    f"Performing full page reload to keep session alive..."
-                )
+            if state["found_counter"] >= 3:
+                bot_print(f"[Hybrid]: Month found {state['found_counter']} times. Reloading...")
                 await page.reload(wait_until="load")
-                _NAV_STATE["found_counter"] = 0
+                state["found_counter"] = 0
+                # Perform a short human idle to scroll and wake up Vue before continuing
+                await _human_like_idle(page, random.randint(15, 25))
                 continue
 
-            # Un-cache the UI by poking a random other month first
-            if other_buttons:
-                poke_btn = random.choice(other_buttons)
-                poke_text = (await poke_btn.text_content() or "").strip()
-                bot_print(f"[Soft-Poke]: Poking '{poke_text}' before target to keep session alive.")
-                
-                try:
-                    async with page.expect_response(_TARGET_API, timeout=1000):
-                        await poke_btn.click(
-                            position={"x": random.randint(3, 10), "y": random.randint(3, 10)}
-                        )
-                except Exception:
-                    pass  # timeout is expected for the un-cache poke
-                
-                # CRITICAL BUG FIX: Wait 1.5s so the network request actually fires!
-                await _asyncio.sleep(1.5)
-
-            # Click the target month and wait for API data
+            # Target found: Just click it (Soft-poke removed per logic specs)
             try:
                 async with page.expect_response(_TARGET_API, timeout=10000):
                     await target_btn.click(
-                        position={"x": random.randint(3, 10), "y": random.randint(3, 10)}
+                        position={"x": random.randint(3, 10), "y": random.randint(3, 10)},
+                        timeout=3000,
                     )
             except Exception as e:
-                bot_print(f"[Warning]: API wait timed out after target click: {e}")
+                bot_print(f"[Warning]: Target click or API wait failed: {e}")
 
             bot_print(f"[Action]: Month button clicked: {target_label}")
             await _asyncio.sleep(0.5)
             return
 
         # ── State 2: Target missing ─────────────────────────────────────
-        _NAV_STATE["missing_counter"] += 1
-        _NAV_STATE["found_counter"] = 0
+        state["missing_counter"] += 1
+        state["found_counter"] = 0
 
-        if _NAV_STATE["missing_counter"] >= 3:
-            # Full reload to check for new UI drops
-            bot_print(
-                f"[Hybrid]: {_NAV_STATE['missing_counter']} consecutive misses. "
-                f"Performing full page reload..."
-            )
+        if state["missing_counter"] >= 3:
+            bot_print(f"[Hybrid]: {state['missing_counter']} consecutive misses. Reloading...")
             await page.reload(wait_until="load")
-            _NAV_STATE["missing_counter"] = 0
+            state["missing_counter"] = 0
+            # No continue here. Let it drop to human_like_idle to scroll naturally.
         else:
             # Soft Poke: click a random month to keep the session alive
             if other_buttons:
                 poke_btn = random.choice(other_buttons)
-                poke_text = (await poke_btn.text_content() or "").strip()
                 try:
-                    async with page.expect_response(_TARGET_API, timeout=1000):
+                    poke_text = (await poke_btn.text_content(timeout=2000) or "").strip()
+                    async with page.expect_response(_TARGET_API, timeout=2000):
                         await poke_btn.click(
-                            position={"x": random.randint(3, 10), "y": random.randint(3, 10)}
+                            position={"x": random.randint(3, 10), "y": random.randint(3, 10)},
+                            timeout=2000,
                         )
+                    bot_print(
+                        f"[Soft-Poke]: Month '{target_label}' not available. "
+                        f"Poked '{poke_text}'."
+                    )
                 except Exception:
-                    pass  # timeout is expected for soft pokes
-                bot_print(
-                    f"[Soft-Poke]: Month '{target_label}' not available. "
-                    f"Poked '{poke_text}' to keep session alive."
-                )
+                    pass
             else:
                 bot_print(
                     f"[Soft-Poke]: Month '{target_label}' not available "

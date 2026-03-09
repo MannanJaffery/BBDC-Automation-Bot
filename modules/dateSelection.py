@@ -52,7 +52,7 @@ _MONTH_MAP = {
 _REVERSE_MONTH_MAP = {v: k for k, v in _MONTH_MAP.items()}
 
 # ─── Session / API state (module-level so it persists across calls) ─────────
-_TARGET_API = "**/api/booking/c3practical/listC3PracticalSlotReleased*"
+_TARGET_API = re.compile(r"listC3PracticalSlotReleased", re.IGNORECASE)
 
 
 # ─── Calendar interaction ──────────────────────────────────────────────────────
@@ -418,7 +418,7 @@ async def _book_slot_and_confirm(page, booked_date: date = None) -> str:
 
 async def _wait_for_booking_captcha(page):
     """
-    Automatically solves the booking CAPTCHA modal using GPT-4o-mini vision.
+    Automatically solves the booking CAPTCHA modal using GPT-5-mini vision.
 
     1. Waits for the captcha dialog to appear.
     2. Screenshots the captcha image and sends it to GPT-4o-mini.
@@ -551,7 +551,10 @@ async def _wait_for_booking_captcha(page):
         # Still visible – click the captcha div to refresh it, then retry
         bot_print(f"[Captcha Second]: Still visible after attempt {attempt}. Refreshing captcha...")
         await captcha_div.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
-        await _asyncio.sleep(1.5)
+
+        # Wait 2 to 5 seconds for the server to load the new captcha image
+        refresh_wait = random.uniform(2.0, 5.0)
+        await _asyncio.sleep(refresh_wait)
 
     bot_print(f"[Captcha Second]: Failed to solve after {MAX_ATTEMPTS} attempts.")
 
@@ -730,18 +733,19 @@ async def _navigate_to_month(page, target_date: date):
                 await _human_like_idle(page, random.randint(15, 25))
                 continue
 
-            # Target found: Just click it (Soft-poke removed per logic specs)
+            # Target found: Just click it (No API wait, bypass Vue cache trap)
             try:
-                async with page.expect_response(_TARGET_API, timeout=10000):
-                    await target_btn.click(
-                        position={"x": random.randint(3, 10), "y": random.randint(3, 10)},
-                        timeout=3000,
-                    )
+                await target_btn.click(
+                    position={"x": random.randint(3, 10), "y": random.randint(3, 10)},
+                    timeout=3000,
+                )
             except Exception as e:
-                bot_print(f"[Warning]: Target click or API wait failed: {e}")
+                bot_print(f"[Warning]: Target click failed: {e}")
 
             bot_print(f"[Action]: Month button clicked: {target_label}")
-            await _asyncio.sleep(0.5)
+
+            # Give Vue.js exactly 1.5 seconds to physically draw the dates on the screen
+            await _asyncio.sleep(1.5)
             return
 
         # ── State 2: Target missing ─────────────────────────────────────
@@ -750,9 +754,20 @@ async def _navigate_to_month(page, target_date: date):
 
         if state["missing_counter"] >= 3:
             bot_print(f"[Hybrid]: {state['missing_counter']} consecutive misses. Reloading...")
-            await page.reload(wait_until="load")
+            try:
+                await page.reload(wait_until="domcontentloaded", timeout=15000)
+            except Exception as e:
+                bot_print(f"[Warning]: Reload failed: {e}")
+
+                
             state["missing_counter"] = 0
-            # No continue here. Let it drop to human_like_idle to scroll naturally.
+            
+            # Force the browser to actually execute the DOM teardown/reload
+            await page.mouse.wheel(0, 800)
+            await _asyncio.sleep(2) 
+            
+            continue
+
         else:
             # Soft Poke: click a random month to keep the session alive
             if other_buttons:

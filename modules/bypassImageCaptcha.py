@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import os
+import random
 from openai import AsyncOpenAI
 from modules.bot_logger import bot_print, is_stopped, BotStoppedException
 
@@ -86,7 +87,14 @@ async def wait_for_captcha(page):
                 bot_print("[+] Captcha solved successfully!")
                 return
 
-            bot_print(f"[!] Captcha still visible after attempt {attempt}. Retrying...")
+            bot_print(f"[!] Captcha still visible after attempt {attempt}. Refreshing image...")
+            # Click the captcha image to trigger a refresh
+            await captcha_container.click()
+            bot_print("[Captcha]: Clicked image to refresh. Waiting for new image to load...")
+
+            # Wait 2 to 5 seconds for the server to render the new image before the next loop
+            refresh_wait = random.uniform(2.0, 5.0)
+            await asyncio.sleep(refresh_wait)
 
         # Exhausted all attempts
         bot_print(f"[!] Failed to solve captcha after {MAX_ATTEMPTS} attempts.")

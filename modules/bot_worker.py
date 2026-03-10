@@ -197,7 +197,7 @@ class BookingBot:
                         await page.locator(
                             "#app > div.v-application--wrap > div > main > div > div > div.flex.nav-web-view.d-none.d-md-flex > div > div.web-view.d-none.d-md-block > div > div > div > div > div > div:nth-child(1) > div > div:nth-child(1) > div:nth-child(1) > div:nth-child(1) > div > button > span"
                         ).click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
-                        await page.wait_for_timeout(1000)
+                        await page.wait_for_timeout(10000)
 
 
                         #book without a fixed instructor (radio button)

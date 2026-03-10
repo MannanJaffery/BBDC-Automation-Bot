@@ -60,8 +60,18 @@ async def wait_for_captcha(page):
 
             bot_print(f"[*] Attempt {attempt}/{MAX_ATTEMPTS}: Capturing captcha image...")
 
-            # Screenshot the captcha image element
-            image_bytes = await captcha_container.screenshot()
+            # Screenshot the captcha image element (with smart safety net)
+            try:
+                image_bytes = await captcha_container.screenshot(timeout=10000)
+            except Exception as e:
+                if not await captcha_container.is_visible():
+                    bot_print("[+] Captcha vanished! Server skipped or accepted previous answer.")
+                    return
+                else:
+                    bot_print(f"[!] Screenshot failed, but captcha is still visible. Retrying... Error: {e}")
+                    await asyncio.sleep(2)
+                    continue
+            
 
             # Send to GPT-4o-mini for OCR
             captcha_text = await _solve_captcha_image(client, image_bytes)
@@ -70,22 +80,27 @@ async def wait_for_captcha(page):
             if is_stopped():
                 raise BotStoppedException()
 
-            # Fill the answer and click verify
             input_field = page.get_by_label("Captcha")
             await input_field.fill("")
             await input_field.fill(captcha_text)
             await page.get_by_role("button", name="Verify").click()
 
-            # Wait a moment for the page to react
-            await asyncio.sleep(2)
+            bot_print("[*] Verify clicked. Waiting up to 8s for server response...")
+
+            # ACTIVELY WAIT FOR CAPTCHA TO DISAPPEAR (Handles slow BBDC servers)
+            try:
+                await captcha_container.wait_for(state="hidden", timeout=30000)
+                bot_print("[+] Captcha solved successfully!")
+                await asyncio.sleep(2) # Give the next page a moment to load
+                return
+            except Exception:
+                # If 8 seconds pass and the captcha is STILL on screen, it was a wrong guess
+                pass
 
             if is_stopped():
                 raise BotStoppedException()
+            
 
-            # Check if captcha is gone
-            if not await captcha_container.is_visible():
-                bot_print("[+] Captcha solved successfully!")
-                return
 
             bot_print(f"[!] Captcha still visible after attempt {attempt}. Refreshing image...")
             # Click the captcha image to trigger a refresh
@@ -93,7 +108,7 @@ async def wait_for_captcha(page):
             bot_print("[Captcha]: Clicked image to refresh. Waiting for new image to load...")
 
             # Wait 2 to 5 seconds for the server to render the new image before the next loop
-            refresh_wait = random.uniform(2.0, 5.0)
+            refresh_wait = random.uniform(4.0, 5.0)
             await asyncio.sleep(refresh_wait)
 
         # Exhausted all attempts

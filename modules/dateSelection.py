@@ -55,6 +55,106 @@ _REVERSE_MONTH_MAP = {v: k for k, v in _MONTH_MAP.items()}
 _TARGET_API = re.compile(r"listC3PracticalSlotReleased", re.IGNORECASE)
 
 
+# ─── Hybrid API/UI: Network Interceptor & Background Scanner ───────────────────
+
+def _setup_api_interceptor(page):
+    """
+    Attach a request listener that silently captures WAF/auth headers and
+    courseType from POST requests to the listC3PracticalSlotReleased endpoint.
+    Safe to call multiple times – only installs once per page.
+    """
+    if getattr(page, "_bbdc_api_cache", None) is not None:
+        return  # already installed
+
+    page._bbdc_api_cache = {"headers": {}, "courseType": None, "url": None}
+
+    def _on_request(request):
+        if request.method != "POST":
+            return
+        if not _TARGET_API.search(request.url):
+            return
+        try:
+            page._bbdc_api_cache["url"] = request.url
+            page._bbdc_api_cache["headers"] = dict(request.headers)
+            post = request.post_data or ""
+            # courseType is sent as a JSON field – grab it quickly
+            import json as _json
+            try:
+                body = _json.loads(post)
+                if "courseType" in body:
+                    page._bbdc_api_cache["courseType"] = body["courseType"]
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    page.on("request", _on_request)
+
+
+async def _secret_api_check(
+    page, target_dates: list, check_whole_month: bool = False
+) -> bool:
+    try:
+        cache = getattr(page, "_bbdc_api_cache", None)
+        if not cache or not cache.get("url") or not cache.get("headers"):
+            return False
+
+        import json as _json
+
+        target_month_str = target_dates[0].strftime("%Y%m") if target_dates else ""
+
+        payload = {
+            "courseType": cache.get("courseType", "3C"),
+            "releasedSlotMonth": target_month_str,
+            "stageSubDesc": "Practical Lesson",
+            "subVehicleType": None,
+            "subStageSubNo": None
+        }
+
+        # Strip headers that cause WAF drops
+        safe_headers = {
+            k: v for k, v in cache["headers"].items()
+            if k.lower() not in ("content-length", "accept-encoding")
+        }
+
+        resp = await page.request.post(
+            cache["url"],
+            headers=safe_headers,
+            data=payload,
+            timeout=8000
+        )
+
+        bot_print(f"     [API Debug]: Status {resp.status}")
+        if resp.status != 200:
+            bot_print(f"     [API Debug]: Non-200 response — possible token expiry or WAF block.")
+            return False
+
+        data = await resp.json()
+        inner = data.get("data", {})
+        slots_by_day = inner.get("releasedSlotListGroupByDay", {})
+
+        if not slots_by_day:
+            return False
+
+        if check_whole_month:
+            bot_print(f"     [API Debug]: Slot(s) found in raw data!")
+            return True
+
+        target_isos = {d.isoformat() for d in target_dates}
+
+        for slot_date_key in slots_by_day.keys():
+            short_date = slot_date_key[:10]
+            if short_date in target_isos and len(slots_by_day[slot_date_key]) > 0:
+                bot_print(f"     [API Debug]: Slot found for {short_date}!")
+                return True
+
+        return False
+
+    except Exception as e:
+        bot_print(f"     [API Debug]: Request error -> {e}")
+        return False
+
+
 # ─── Calendar interaction ──────────────────────────────────────────────────────
 
 # ── High-level dispatch functions (called from main.py) ────────────────────────
@@ -82,6 +182,7 @@ async def select_specific_date(page, target_date: date):
     """
     _validate_not_past(target_date)
     iso = target_date.isoformat()
+    _setup_api_interceptor(page)
 
     bot_print(f"\n{'=' * 55}")
     bot_print(f"  MODE: Specific Date  |  Target: {iso}")
@@ -120,7 +221,9 @@ async def select_specific_date(page, target_date: date):
         # Not available or no slots → idle and retry
         delay = random.randint(40, 60)
         bot_print(f"[Checking]: {iso} - Status: Not Available. Retrying in {delay}s...")
-        await _human_like_idle(page, delay)
+        slot_dropped = await _human_like_idle(page, delay, target_dates=[target_date])
+        if slot_dropped:
+            continue
 
 
 
@@ -139,6 +242,8 @@ async def select_date_range(page, start_date: date, end_date: date):
     if start_date > end_date:
         bot_print("[Error]: Start date must be before or equal to end date.")
         raise ValueError("Start date must be <= end date.")
+
+    _setup_api_interceptor(page)
 
     bot_print(f"\n{'=' * 55}")
     bot_print(
@@ -165,6 +270,8 @@ async def select_whole_month(page, month: int, year: int):
     clicks only the FIRST available day, then exits.
     Refreshes only after the entire month has been checked with no match.
     """
+    _setup_api_interceptor(page)
+
     last_day = _cal.monthrange(year, month)[1]
     today = date.today()
     month_label = _format_month_button_label(date(year, month, 1))
@@ -293,7 +400,13 @@ async def _batch_first_available(
             f"[Action]: No available date found in this pass. "
             f"Waiting {delay}s before next check..."
         )
-        await _human_like_idle(page, delay)
+        slot_dropped = await _human_like_idle(
+            page, delay,
+            target_dates=candidates,
+            check_whole_month=(len(candidates) > 15),
+        )
+        if slot_dropped:
+            continue
 
 
 
@@ -442,7 +555,7 @@ async def _wait_for_booking_captcha(page):
         #     state="visible", timeout=10000
         # )
 
-        await captcha_div.wait_for(state="visible", timeout=10000)
+        await captcha_div.wait_for(state="visible", timeout=15000)
 
         await _asyncio.sleep(1)
 
@@ -459,14 +572,24 @@ async def _wait_for_booking_captcha(page):
 
         # The captcha is rendered directly in this div (no <img> inside)
 
-        # Screenshot the div itself
-        image_bytes = await captcha_div.screenshot()
-        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        # Screenshot the div itself (with smart safety net)
+        try:
+            image_bytes = await captcha_div.screenshot(timeout=10000)
+            b64 = base64.b64encode(image_bytes).decode("utf-8")
+        except Exception as e:
+            if not await captcha_div.is_visible():
+                bot_print("[+] Captcha vanished! Server skipped or accepted previous answer.")
+                return
+            else:
+                bot_print(f"[!] Screenshot failed, but captcha is still visible. Retrying... Error: {e}")
+                await _asyncio.sleep(2)
+                continue
+        
 
         if is_stopped():
             raise BotStoppedException()
 
-        # Send to GPT-4o-mini for OCR
+        # Send to GPT-5o-mini for OCR
         bot_print("[Captcha]: Sending image to AI model...")
         response = await client.chat.completions.create(
             model="gpt-5-mini",
@@ -497,25 +620,22 @@ async def _wait_for_booking_captcha(page):
         if is_stopped():
             raise BotStoppedException()
 
-        # Fill the answer and click CONFIRM
+# Fill the answer and click CONFIRM
         input_field = top_dialog.get_by_label("Captcha")
         await input_field.fill("")
         await input_field.fill(captcha_text)
-        await _asyncio.sleep(3)
+        await _asyncio.sleep(1)
         await top_dialog.get_by_role("button", name="CONFIRM").click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
 
-        bot_print("[Captcha]: CONFIRM clicked for the second captcha. Checking result...")
+        bot_print("[Captcha]: CONFIRM clicked for the second captcha. Waiting up to 8s for server...")
 
-        # Wait for the page to react
-        await _asyncio.sleep(5)
-
-        if is_stopped():
-            raise BotStoppedException()
-
-        # Check if the dialog has disappeared (success)
-        if not await captcha_div.is_visible():
+        # ACTIVELY WAIT FOR CAPTCHA TO DISAPPEAR (Handles slow BBDC servers)
+        try:
+            await captcha_div.wait_for(state="hidden", timeout=15000)
+            
             bot_print("[Captcha Second]: Solved successfully and not visible now!")
-            await _asyncio.sleep(5) #waiting here just in case
+            await _asyncio.sleep(3) # waiting here just in case before handling final popup
+            
             # --- FINAL SUCCESS POP-UP HANDLER ---
             bot_print("[Final]: Captcha accepted. Waiting for the Success Pop-up...")
 
@@ -523,47 +643,58 @@ async def _wait_for_booking_captcha(page):
                 # 1. Target the only active dialog remaining
                 success_dialog = page.locator(".v-dialog--active").last
                 
-                # 2. Wait for the 'CLOSE' button to appear (it usually takes a second for the server to reply)
-                # We use a 10s timeout to account for server lag after the captcha
+                # 2. Wait for the 'CLOSE' button to appear
                 close_btn = success_dialog.get_by_role("button", name="CLOSE").first
                 await close_btn.wait_for(state="visible", timeout=10000)
                 
-                bot_print("[Final]: Success Pop-up in wich we have to close confirmed. Clicking CLOSE to finish.")
+                bot_print("[Final]: Success Pop-up confirmed. Clicking CLOSE to finish.")
                 
                 # 3. Click the button and wait for the dialog to disappear
                 await close_btn.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
                 await success_dialog.wait_for(state="hidden", timeout=5000)
                 
-                # 4. Final safety sleep: Let the page refresh/redirect before killing the browser
+                # 4. Final safety sleep
                 bot_print("[Final]: Booking finalized. Waiting for page refresh...")
                 await _asyncio.sleep(5) 
 
-                bot_print("now returning after closing the last dialog box")
-                await _asyncio.sleep(5) #last wait
+                bot_print("Now returning after closing the last dialog box.")
                 return
 
             except Exception as e:
                 bot_print(f"[Warning]: The final CLOSE pop-up didn't appear as expected: {e}")
-                # Always take a screenshot if the final step fails
                 await page.screenshot(path="final_step_debug.png")
                 return
+                
+        except Exception:
+            # If 8 seconds pass and the modal is still there, it was a wrong guess
+            pass
+
+        if is_stopped():
+            raise BotStoppedException()
 
         # Still visible – click the captcha div to refresh it, then retry
         bot_print(f"[Captcha Second]: Still visible after attempt {attempt}. Refreshing captcha...")
         await captcha_div.click(position={"x": random.randint(3, 10), "y": random.randint(3, 10)})
 
         # Wait 2 to 5 seconds for the server to load the new captcha image
-        refresh_wait = random.uniform(2.0, 5.0)
+        refresh_wait = random.uniform(4.0, 5.0)
         await _asyncio.sleep(refresh_wait)
 
     bot_print(f"[Captcha Second]: Failed to solve after {MAX_ATTEMPTS} attempts.")
 
 
 # ── Human-like idle behaviour (booking page only) ─────────────────────────────
-async def _human_like_idle(page, total_seconds: int):
+async def _human_like_idle(
+    page, total_seconds: int,
+    target_dates: list = None, check_whole_month: bool = False,
+):
     """
     Fill *total_seconds* of idle time with gentle, asymmetric scrolls
     and jittery mouse drifts. Breaks mechanical symmetry to avoid WAF detection.
+
+    If *target_dates* is provided, a background API check runs during each
+    idle gap. When a slot is detected the page is reloaded immediately and
+    the function returns True so the caller can restart its scan loop.
     """
     viewport = page.viewport_size or {"width": 1280, "height": 720}
     vw, vh = viewport["width"], viewport["height"]
@@ -588,12 +719,32 @@ async def _human_like_idle(page, total_seconds: int):
     total_w = sum(weights)
     gaps = [w / total_w * total_seconds for w in weights]
 
+    scout_count = len(actions) + 1  # one check per gap (including final)
+    if target_dates:
+        target_str = target_dates[0].strftime('%b %Y')
+        bot_print(f"[Idle]: Starting {total_seconds}s wait. {scout_count} API scouts queued for {target_str}.")
+    else:
+        bot_print(f"[Idle]: Starting {total_seconds}s wait (no API scouting).")
+
     for idx, action in enumerate(actions):
         if is_stopped():
-            return
+            return False
         
         # --- idle gap before this action ---
         await _asyncio.sleep(gaps[idx])
+
+        # ── Background API check during idle gap ──────────────────────
+        if target_dates:
+            bot_print(f"  -> [Scout {idx + 1}/{scout_count}]: API checking DB for {target_dates[0].strftime('%b %Y')}...")
+        if target_dates and await _secret_api_check(page, target_dates, check_whole_month):
+            bot_print("\n" + "!" * 55)
+            bot_print("  *** SLOT DROP DETECTED BY API SCANNER ***")
+            bot_print("!" * 55 + "\n")
+            try:
+                await page.reload(wait_until="domcontentloaded", timeout=15000)
+            except Exception as e:
+                bot_print(f"[Warning]: Reload timeout during API trigger: {e}")
+            return True
 
         if action == "scroll":
             # Asymmetric scroll: Random distance, biased to scroll down
@@ -649,6 +800,21 @@ async def _human_like_idle(page, total_seconds: int):
     # --- remaining gap after the last action ---
     await _asyncio.sleep(gaps[-1])
 
+    # One final API check before returning
+    if target_dates:
+        bot_print(f"  -> [Scout {scout_count}/{scout_count}]: Final API check for {target_dates[0].strftime('%b %Y')}...")
+    if target_dates and await _secret_api_check(page, target_dates, check_whole_month):
+        bot_print("\n" + "!" * 55)
+        bot_print("  *** SLOT DROP DETECTED BY API SCANNER ***")
+        bot_print("!" * 55 + "\n")
+        try:
+            await page.reload(wait_until="domcontentloaded", timeout=15000)
+        except Exception as e:
+            bot_print(f"[Warning]: Final reload timeout during API trigger: {e}")
+        return True
+
+    return False
+
 
 
     
@@ -695,9 +861,13 @@ async def _navigate_to_month(page, target_date: date):
         bot_print(f"[Action]: Navigating to Month: {target_label}")
 
         month_list = page.locator(_MONTH_LIST_SELECTOR)
-        await month_list.wait_for(state="visible", timeout=15000)
+        try:
+            await month_list.wait_for(state="visible", timeout=30000)
+        except Exception:
+            bot_print("[Error]: Calendar completely hidden or timed out after 30s.")
+            bot_print("[Recovery]: Forcing a clean session restart to fix the UI...")
 
-        await page.wait_for_timeout(2000)  # Give Vue 2s to render all buttons
+        await page.wait_for_timeout(5000)  # Give Vue 5s to render all buttons
 
         buttons = month_list.locator("button")
         count = await buttons.count()
@@ -727,10 +897,10 @@ async def _navigate_to_month(page, target_date: date):
 
             if state["found_counter"] >= 3:
                 bot_print(f"[Hybrid]: Month found {state['found_counter']} times. Reloading...")
-                await page.reload(wait_until="load")
+                await page.reload(wait_until="domcontentloaded", timeout=30000)
                 state["found_counter"] = 0
                 # Perform a short human idle to scroll and wake up Vue before continuing
-                await _human_like_idle(page, random.randint(15, 25))
+                await _human_like_idle(page, random.randint(15, 25), target_dates=None)
                 continue
 
             # Target found: Just click it (No API wait, bypass Vue cache trap)
@@ -755,7 +925,7 @@ async def _navigate_to_month(page, target_date: date):
         if state["missing_counter"] >= 3:
             bot_print(f"[Hybrid]: {state['missing_counter']} consecutive misses. Reloading...")
             try:
-                await page.reload(wait_until="domcontentloaded", timeout=15000)
+                await page.reload(wait_until="domcontentloaded", timeout=30000)
             except Exception as e:
                 bot_print(f"[Warning]: Reload failed: {e}")
 
@@ -774,24 +944,22 @@ async def _navigate_to_month(page, target_date: date):
                 poke_btn = random.choice(other_buttons)
                 try:
                     poke_text = (await poke_btn.text_content(timeout=2000) or "").strip()
+                    bot_print(f"[Soft-Poke]: Target '{target_label}' missing. Poking {poke_text} to refresh...")
                     async with page.expect_response(_TARGET_API, timeout=2000):
                         await poke_btn.click(
                             position={"x": random.randint(3, 10), "y": random.randint(3, 10)},
                             timeout=2000,
                         )
-                    bot_print(
-                        f"[Soft-Poke]: Month '{target_label}' not available. "
-                        f"Poked '{poke_text}'."
-                    )
+                    bot_print(f"[Soft-Poke]: API response confirmed via {poke_text}.")
                 except Exception:
-                    pass
+                    bot_print(f"[Soft-Poke]: Clicked {poke_text}, but no API response detected.")
             else:
                 bot_print(
                     f"[Soft-Poke]: Month '{target_label}' not available "
                     f"and no other months found."
                 )
 
-        await _human_like_idle(page, random.randint(40, 60))
+        await _human_like_idle(page, random.randint(40, 60), target_dates=[target_date], check_whole_month=True)
 
 
 # ── Legacy wrapper (kept for backward compatibility) ───────────────────────────

@@ -294,6 +294,7 @@ class BookingBot:
                                 f"[Bot {self.user_id}]: Booking completed "
                                 f"-> {slot_details}"
                             )
+                            raise BotStoppedException("Booking secured safely. Terminating this bot's thread.")
 
                     except SessionKickedException:
                         raise

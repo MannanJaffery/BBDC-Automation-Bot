@@ -94,6 +94,8 @@ def _setup_api_interceptor(page):
 async def _secret_api_check(
     page, target_dates: list, check_whole_month: bool = False
 ) -> bool:
+    if getattr(page, "_disable_api", False):
+        return False
     try:
         cache = getattr(page, "_bbdc_api_cache", None)
         if not cache or not cache.get("url") or not cache.get("headers"):
@@ -126,7 +128,8 @@ async def _secret_api_check(
 
         bot_print(f"     [API Debug]: Status {resp.status}")
         if resp.status != 200:
-            bot_print(f"     [API Debug]: Non-200 response — possible token expiry or WAF block.")
+            bot_print(f"     [WAF Warning]: Non-200 response (status {resp.status}) — possible WAF block. Disabling API for this page.")
+            page._disable_api = True
             return False
 
         data = await resp.json()
@@ -151,7 +154,8 @@ async def _secret_api_check(
         return False
 
     except Exception as e:
-        bot_print(f"     [API Debug]: Request error -> {e}")
+        bot_print(f"     [Tarpit/Timeout Warning]: API request failed -> {e}. Disabling API for this page.")
+        page._disable_api = True
         return False
 
 
@@ -719,10 +723,12 @@ async def _human_like_idle(
     total_w = sum(weights)
     gaps = [w / total_w * total_seconds for w in weights]
 
-    scout_count = len(actions) + 1  # one check per gap (including final)
+    # Pick exactly 2 random gaps for API checks (strict limit)
+    api_check_gaps = set(random.sample(range(num_gaps), min(2, num_gaps)))
+
     if target_dates:
         target_str = target_dates[0].strftime('%b %Y')
-        bot_print(f"[Idle]: Starting {total_seconds}s wait. {scout_count} API scouts queued for {target_str}.")
+        bot_print(f"[Idle]: Starting {total_seconds}s wait. 2 API scouts queued for {target_str}.")
     else:
         bot_print(f"[Idle]: Starting {total_seconds}s wait (no API scouting).")
 
@@ -734,9 +740,9 @@ async def _human_like_idle(
         await _asyncio.sleep(gaps[idx])
 
         # ── Background API check during idle gap ──────────────────────
-        if target_dates:
-            bot_print(f"  -> [Scout {idx + 1}/{scout_count}]: API checking DB for {target_dates[0].strftime('%b %Y')}...")
-        if target_dates and await _secret_api_check(page, target_dates, check_whole_month):
+        if target_dates and idx in api_check_gaps and not getattr(page, "_disable_api", False):
+            bot_print(f"  -> [Scout]: API checking DB for {target_dates[0].strftime('%b %Y')}...")
+        if target_dates and idx in api_check_gaps and not getattr(page, "_disable_api", False) and await _secret_api_check(page, target_dates, check_whole_month):
             bot_print("\n" + "!" * 55)
             bot_print("  *** SLOT DROP DETECTED BY API SCANNER ***")
             bot_print("!" * 55 + "\n")
@@ -799,19 +805,6 @@ async def _human_like_idle(
 
     # --- remaining gap after the last action ---
     await _asyncio.sleep(gaps[-1])
-
-    # One final API check before returning
-    if target_dates:
-        bot_print(f"  -> [Scout {scout_count}/{scout_count}]: Final API check for {target_dates[0].strftime('%b %Y')}...")
-    if target_dates and await _secret_api_check(page, target_dates, check_whole_month):
-        bot_print("\n" + "!" * 55)
-        bot_print("  *** SLOT DROP DETECTED BY API SCANNER ***")
-        bot_print("!" * 55 + "\n")
-        try:
-            await page.reload(wait_until="domcontentloaded", timeout=15000)
-        except Exception as e:
-            bot_print(f"[Warning]: Final reload timeout during API trigger: {e}")
-        return True
 
     return False
 

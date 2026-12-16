@@ -7,8 +7,8 @@ thread with its own asyncio event loop and Playwright browser.
 
 Usage (GUI):
     bot = BookingBot(
-        user_id="108l16101989",
-        password="162099",
+        user_id="YOUR_LOGIN_ID",
+        password="YOUR_PASSWORD",
         date_config={"type": "specific", "dates": [date(2026,3,15)], ...},
         logger_callback=log_queue.put,
         stop_event=threading.Event(),
@@ -17,8 +17,8 @@ Usage (GUI):
 
 Usage (Standalone):
     bot = BookingBot(
-        user_id="108l16101989",
-        password="162099",
+        user_id="YOUR_LOGIN_ID",
+        password="YOUR_PASSWORD",
         date_config=config,
         logger_callback=print,
     )
